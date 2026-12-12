@@ -114,6 +114,9 @@ class TracePosition:
 
 def predict_trace(cut: Cutout, geom: Geometry) -> TracePosition:
     g = geom.at(cut.xpix + cut.x0, cut.ypix + cut.y0)
+    missing = [k for k in ("dx", "tilt", "blue", "red") if not np.isfinite(g.get(k, np.nan))]
+    if missing:
+        raise ValueError(f"the star geometry has no {', '.join(missing)} plane to place the target's trace")
     return TracePosition(cut.xpix, cut.ypix, g["dx"], g["tilt"], cut.ypix + g["blue"], cut.ypix + g["red"])
 
 

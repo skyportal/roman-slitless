@@ -87,8 +87,12 @@ The 2MASS ties agree with the hand values: prism dJ 0.62, dH 0.70; grism dJ 0.58
   wavelength. For SN 2026zjg the SN fluxes come out 0.15 (J) to 0.4 (H) mag brighter than with a
   2-D host model.
 - **Doubled frames.** Some exposures show doubled sources (a pointing jump during the
-  exposure), for example three of nine 2026aaqg frames and the 98 s frames of visit 1022. They are
-  not detected automatically.
+  exposure), for example three of nine 2026aaqg frames and the 98 s frames of program 1022
+  (two of the four 2026wpy frames among them). A frame where no star trace is found, or where the
+  copies leave no star isolated, is refused with an error saying so; on synthetic frames that
+  happens when the copy is about 15 px across the dispersion. Other offsets are not caught: a
+  copy within 7 px gives fluxes far from the truth, and one 25 px away halves the flux, both
+  without an error.
 - **WCS.** Exposures from the 1022 visit at MJD 61304.4 have an L2 WCS off by about 195″. The
   target then lands on the wrong pixels, and nothing here detects it.
 - **L1 ramps.** `l1.py` and `ramp.py` read and fit raw ramps, but `reduce_target` uses L2 only.

@@ -256,6 +256,9 @@ def fit_geometry(traces: pd.DataFrame, element: str, detector: str) -> Geometry:
     if traces.empty:
         raise ValueError("no star traces to fit the geometry")
     t = traces[(traces.isolation < el.isolation[1]) & ~traces.crowded]
+    if t.empty:
+        # A pointing jump during the exposure doubles every star, so none is isolated.
+        raise ValueError(f"none of the {len(traces)} star traces is isolated (a doubled or crowded frame?)")
     # One measured edge is still useful (grism blue edges are often lost in the noise).
     good_len = t.length.between(*el.length) | t.length.isna()
     g = Geometry(element.upper(), detector.upper())

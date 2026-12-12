@@ -5,7 +5,7 @@ import roman_slitless.extract as ex
 import roman_slitless.pipeline as pl
 from roman_slitless.calib import ELEMENTS
 from roman_slitless.extract import cross_profile, extract_rows, predict_trace, refine_trace
-from roman_slitless.geometry import edge_crossings, fit_geometry, star_traces
+from roman_slitless.geometry import Geometry, edge_crossings, fit_geometry, star_traces
 
 from .synth import TRUTH, X0, Y0, dx_true, flat_absflux, prism_frame
 
@@ -72,3 +72,28 @@ def test_reduce_frame_end_to_end(monkeypatch):
     mid = fs.rows.frac.between(0.15, 0.85)
     assert np.nanmedian(fs.rows.flam[mid]) == pytest.approx(stretch / 1e19, rel=0.03)
     assert fs.rows.wavelength_nm[mid].between(751, 1796).all()
+
+
+def test_doubled_frame_fails_with_a_clear_message(monkeypatch):
+    """A pointing jump that puts a copy of every star 15 px across the dispersion leaves none isolated."""
+    tab = flat_absflux()
+    monkeypatch.setattr(pl, "load_absflux", lambda *a, **k: tab)
+    monkeypatch.setattr(ex, "load_absflux", lambda *a, **k: tab)
+    cut, stars = prism_frame(sn_amp=1.0)
+    cut.sci = 0.5 * (cut.sci + np.roll(cut.sci, (5, 15), axis=(0, 1)))
+    with pytest.raises(ValueError, match="none of the .* star traces is isolated"):
+        pl.reduce_frame(cut, stars)
+
+
+def test_geometry_without_isolated_stars_is_refused(frame):
+    _, _, t, _ = frame
+    with pytest.raises(ValueError, match=f"none of the {len(t)} star traces"):
+        fit_geometry(t.assign(crowded=True), "PRISM", "WFI04")
+
+
+def test_trace_prediction_needs_both_edge_planes(frame):
+    cut, _, _, geom = frame
+    partial = Geometry(geom.element, geom.detector, dict(geom.coef), geom.rms, geom.n)
+    partial.coef["blue"] = np.array([np.nan, 0.0, 0.0])
+    with pytest.raises(ValueError, match="no blue plane"):
+        predict_trace(cut, partial)
