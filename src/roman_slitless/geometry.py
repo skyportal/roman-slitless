@@ -155,6 +155,58 @@ def isolation(d: np.ndarray, line, rows: np.ndarray) -> float:
     return float(np.nanmax(np.r_[side[:7], side[-7:]]) / peak) if peak > 0 else np.nan
 
 
+# A pointing jump during the exposure repeats every source at one offset. Second images seen
+# in flight data sit 3-6 px across the dispersion at 41-95% of the first; on clean frames the
+# profile 3 px out is 0.05-0.13 of the peak.
+DOUBLED = 0.2
+_DOUBLING_HALF = 24
+
+
+def _star_cross_profile(d: np.ndarray, row, el: Element, half: int = _DOUBLING_HALF):
+    """Peak-normalised profile across one star's trace, median over the middle 60% of its rows."""
+    lo, hi = el.rows
+    if np.isfinite(row.blue) and np.isfinite(row.red):
+        lo, hi = sorted((row.blue, row.red))
+    ny, nx = d.shape
+    rr = np.arange(max(int(row.y + lo + 0.2 * (hi - lo)), 0), min(int(row.y + lo + 0.8 * (hi - lo)), ny))
+    xt = np.rint(row.x + row.dx + row.tilt * (rr - row.y)).astype(int)
+    ok = (xt - half >= 0) & (xt + half + 1 <= nx)
+    if ok.sum() < 10:
+        return None
+    u = np.arange(-half, half + 1)
+    p = np.nanmedian(d[rr[ok][:, None], xt[ok][:, None] + u[None, :]], axis=0)
+    p = p - np.nanmedian(np.r_[p[:3], p[-3:]])
+    peak = np.nanmax(p[half - 2:half + 3])
+    return p / peak if peak > 0 else None
+
+
+def doubling(cut: Cutout, traces: pd.DataFrame, element: str | None = None) -> dict:
+    """How strongly the stars' traces are repeated across the dispersion.
+
+    `second` is the median over uncrowded stars of each profile's highest point 3-21 px from the
+    trace, relative to its peak; `offset` is where the stacked profile peaks in that range and
+    `width` the median rms width of the central +-6 px. A copy along the dispersion, or one under
+    3 px across it, does not show here.
+    """
+    el = ELEMENTS[(element or cut.element).upper()]
+    out = dict(n=0, second=np.nan, offset=None, width=np.nan)
+    if traces.empty:
+        return out
+    d = np.where(cut.good(), cut.sci, np.nan)
+    profs = [p for _, r in traces[~traces.crowded].iterrows() if (p := _star_cross_profile(d, r, el)) is not None]
+    if not profs:
+        return out
+    profs = np.array(profs)
+    u = np.arange(-_DOUBLING_HALF, _DOUBLING_HALF + 1)
+    side = (np.abs(u) >= 3) & (np.abs(u) <= _DOUBLING_HALF - 3)
+    core = np.clip(profs, 0, None) * (np.abs(u) <= 6)
+    mu = (core * u).sum(1) / core.sum(1)
+    width = np.sqrt((core * (u - mu[:, None]) ** 2).sum(1) / core.sum(1))
+    stack = np.nanmedian(profs, axis=0)
+    return dict(n=len(profs), second=float(np.nanmedian(np.nanmax(profs[:, side], axis=1))),
+                offset=int(u[side][np.nanargmax(stack[side])]), width=float(np.nanmedian(width)))
+
+
 def star_traces(cut: Cutout, xs, ys, element: str | None = None, mags=None, isolation_mag: float = 2.5) -> pd.DataFrame:
     """Trace offset, tilt and edges of every star whose trace window lies in the cutout.
 

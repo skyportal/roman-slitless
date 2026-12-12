@@ -5,7 +5,7 @@ import roman_slitless.extract as ex
 import roman_slitless.pipeline as pl
 from roman_slitless.calib import ELEMENTS
 from roman_slitless.extract import cross_profile, extract_rows, predict_trace, refine_trace
-from roman_slitless.geometry import Geometry, edge_crossings, fit_geometry, star_traces
+from roman_slitless.geometry import Geometry, doubling, edge_crossings, fit_geometry, star_traces
 
 from .synth import TRUTH, X0, Y0, dx_true, flat_absflux, prism_frame
 
@@ -74,15 +74,48 @@ def test_reduce_frame_end_to_end(monkeypatch):
     assert fs.rows.wavelength_nm[mid].between(751, 1796).all()
 
 
-def test_doubled_frame_fails_with_a_clear_message(monkeypatch):
-    """A pointing jump that puts a copy of every star 15 px across the dispersion leaves none isolated."""
+def _doubled(r=0.4, shift=(0, 5)):
+    """prism_frame plus a copy of every source `shift` (rows, columns) away at `r` of its flux."""
+    cut, stars = prism_frame(sn_amp=1.0)
+    cut.sci = (cut.sci + r * np.roll(cut.sci, shift, axis=(0, 1))) / (1 + r)
+    return cut, stars
+
+
+def _flat_tables(monkeypatch):
     tab = flat_absflux()
     monkeypatch.setattr(pl, "load_absflux", lambda *a, **k: tab)
     monkeypatch.setattr(ex, "load_absflux", lambda *a, **k: tab)
-    cut, stars = prism_frame(sn_amp=1.0)
-    cut.sci = 0.5 * (cut.sci + np.roll(cut.sci, (5, 15), axis=(0, 1)))
-    with pytest.raises(ValueError, match="none of the .* star traces is isolated"):
+
+
+def test_doubling_is_near_zero_on_a_clean_frame(frame):
+    cut, _, t, _ = frame
+    d = doubling(cut, t)
+    assert d["n"] >= 15
+    assert d["second"] < 0.05
+
+
+@pytest.mark.parametrize("shift", [(0, 3), (0, -5), (12, 7), (5, 15), (0, 20)])
+def test_doubling_measures_a_second_image_across_the_dispersion(shift):
+    cut, stars = _doubled(r=0.4, shift=shift)
+    t = star_traces(cut, stars.xabs.values - X0, stars.yabs.values - Y0, "PRISM", stars.mag.values)
+    d = doubling(cut, t)
+    assert d["second"] == pytest.approx(0.4, abs=0.05)
+    assert d["offset"] == shift[1]
+
+
+def test_doubled_frame_fails_with_a_clear_message(monkeypatch):
+    """A second image 5 px across the dispersion at 40% of the first, like the doubled 2026aaqg frames."""
+    _flat_tables(monkeypatch)
+    cut, stars = _doubled(r=0.4, shift=(0, 5))
+    with pytest.raises(ValueError, match=r"doubled traces: a second image \+5 px .* about 40%"):
         pl.reduce_frame(cut, stars)
+
+
+def test_doubled_frame_can_still_be_extracted_on_request(monkeypatch):
+    _flat_tables(monkeypatch)
+    cut, stars = _doubled(r=0.4, shift=(0, 5))
+    fs = pl.reduce_frame(cut, stars, reject_doubled=False)
+    assert fs.meta["doubling"]["second"] > 0.3
 
 
 def test_geometry_without_isolated_stars_is_refused(frame):

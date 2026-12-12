@@ -20,7 +20,7 @@ from .extract import (
     solve_rows,
     tie_2mass,
 )
-from .geometry import edge_crossings, fit_geometry, star_traces
+from .geometry import DOUBLED, doubling, edge_crossings, fit_geometry, star_traces
 from .spectrum import FrameSpectrum, combine, default_bins
 
 log = logging.getLogger(__name__)
@@ -45,7 +45,8 @@ def star_pixels(cut: Cutout, cat: pd.DataFrame):
 
 def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = None, host=None,
                  model: str | None = None, window: tuple[int, int] | None = None,
-                 trace_shift: float | None = None, min_trace_snr: float = 30.0) -> FrameSpectrum:
+                 trace_shift: float | None = None, min_trace_snr: float = 30.0,
+                 reject_doubled: bool = True) -> FrameSpectrum:
     """Extract the target in one cutout.
 
     stars: Gaia-like catalogue (ra, dec, mag) for the trace geometry and profiles. tmass: 2MASS
@@ -55,12 +56,19 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     trace_shift: x offset (px) of the trace from the star-plane prediction; None fits it from
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
+    reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
     """
     el = ELEMENTS[cut.element]
     det = cut.detector
     sx, sy, inside = star_pixels(cut, stars)
     mags = stars.mag.values if "mag" in stars else None
     traces = star_traces(cut, sx[inside], sy[inside], el.name, None if mags is None else mags[inside])
+    dbl = doubling(cut, traces, el.name)
+    if reject_doubled and dbl["second"] > DOUBLED:
+        raise ValueError(
+            f"doubled traces: a second image {dbl['offset']:+d} px across the dispersion at about "
+            f"{dbl['second']:.0%} of the first (median of {dbl['n']} stars), from a pointing jump during the exposure"
+        )
     geom = fit_geometry(traces, el.name, det)
     profile = cross_profile(cut, traces)
     pos = predict_trace(cut, geom)
@@ -96,7 +104,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src,
         y_blue=sol.y_blue, y_red=sol.y_red, stretch=sol.stretch,
         y_blue_geometry=fallback.y_blue, y_red_geometry=fallback.y_red,
-        geometry=geom.summary(), nstars_profile=profile.nstars,
+        geometry=geom.summary(), nstars_profile=profile.nstars, doubling=dbl,
         tie=dict(dJ=tie.dJ, dH=tie.dH, eJ=tie.eJ, eH=tie.eH, n=tie.n, source=tie.source),
         model=model or ("host+linear" if host is not None else "linear"), window=window,
     )
@@ -115,7 +123,7 @@ class TargetResult:
 def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=None, host: str | None = "legacy",
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
-                  trace_shift: float | None = None) -> TargetResult:
+                  trace_shift: float | None = None, reject_doubled: bool = True) -> TargetResult:
     """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts."""
     from . import catalogs
 
@@ -160,7 +168,8 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
             except ValueError:
                 hp = None
         try:
-            res.frames.append(reduce_frame(cut, stars, tmass, host=hp, trace_shift=trace_shift))
+            res.frames.append(reduce_frame(cut, stars, tmass, host=hp, trace_shift=trace_shift,
+                                           reject_doubled=reject_doubled))
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
     for el in {f.meta["element"] for f in res.frames}:

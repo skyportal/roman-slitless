@@ -40,7 +40,8 @@ def _extract(a):
     stars = pd.read_csv(a.gaia) if a.gaia else None
     tmass = pd.read_csv(a.tmass) if a.tmass else None
     res = reduce_target(a.ra, a.dec, elements=a.elements, obs_ids=a.obs_id, host=None if a.no_host else "legacy",
-                        bin_nm=a.bin, cutouts=cutouts, stars=stars, tmass=tmass, trace_shift=a.trace_shift)
+                        bin_nm=a.bin, cutouts=cutouts, stars=stars, tmass=tmass, trace_shift=a.trace_shift,
+                        reject_doubled=not a.keep_doubled)
     for f in res.frames:
         f.rows.to_csv(out / "frames" / f"{f.meta['obs_id']}.csv", index=False)
     for el, c in res.combined.items():
@@ -102,6 +103,7 @@ def main(argv=None):
     s.add_argument("--tmass", help="2MASS CSV (ra, dec, j_m, h_m, ph_qual) instead of querying IRSA")
     s.add_argument("--no-host", action="store_true", help="fit a linear background only")
     s.add_argument("--trace-shift", type=float, help="trace x offset (px) from the star-plane prediction")
+    s.add_argument("--keep-doubled", action="store_true", help="extract frames whose star traces look doubled")
     s.add_argument("--bin", type=float, default=25.0, help="combined bin width (nm)")
     s.add_argument("--plot", action="store_true")
     s.set_defaults(func=_extract)

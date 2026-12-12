@@ -46,7 +46,9 @@ For each exposure:
 1. **Trace geometry from field stars.** Gaia stars on the same cutout are traced. The trace x
    offset, tilt and half-plateau blue and red edge rows are fitted as planes in detector (x, y).
    The planes are measured relative to the WCS positions, so a WCS offset common to the frame
-   cancels.
+   cancels. A frame whose stars show a second image across the dispersion (a pointing jump
+   during the exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it
+   anyway.
 2. **Cross-dispersion profile.** The de-tilted profiles of the brightest isolated stars are
    stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
    defines stellar trace fluxes.
@@ -86,13 +88,15 @@ The 2MASS ties agree with the hand values: prism dJ 0.62, dH 0.70; grism dJ 0.58
 - **Host profiles are one-dimensional and grey.** The z-band profile does not change with
   wavelength. For SN 2026zjg the SN fluxes come out 0.15 (J) to 0.4 (H) mag brighter than with a
   2-D host model.
-- **Doubled frames.** Some exposures show doubled sources (a pointing jump during the
-  exposure), for example three of nine 2026aaqg frames and the 98 s frames of program 1022
-  (two of the four 2026wpy frames among them). A frame where no star trace is found, or where the
-  copies leave no star isolated, is refused with an error saying so; on synthetic frames that
-  happens when the copy is about 15 px across the dispersion. Other offsets are not caught: a
-  copy within 7 px gives fluxes far from the truth, and one 25 px away halves the flux, both
-  without an error.
+- **Doubled frames.** A pointing jump during the exposure repeats every source. `geometry.doubling`
+  takes each uncrowded star's profile across its trace and finds its highest point 3-21 px out.
+  The frame is refused when the median over stars exceeds 0.2 of the peak (clean frames: 0.05-0.13).
+  On the 17 2026aaqg, 2026zjg and 2026wpy frames this refuses all seven known doubled frames,
+  four with second images 3-6 px out at 31-89% of the first and three where no star trace is
+  found, and extracts all ten clean ones. On synthetic frames it catches copies 3-20 px across
+  the dispersion at 40% or more of the first image. It misses a copy along the dispersion (1.18
+  times the flux for an equal copy), one more than 21 px across (half the flux for an equal copy,
+  which the 2MASS tie should absorb since the stars are halved too; not checked) and one below about 20% of the first (fluxes within 12%).
 - **WCS.** Exposures from the 1022 visit at MJD 61304.4 have an L2 WCS off by about 195″. The
   target then lands on the wrong pixels, and nothing here detects it.
 - **L1 ramps.** `l1.py` and `ramp.py` read and fit raw ramps, but `reduce_target` uses L2 only.
