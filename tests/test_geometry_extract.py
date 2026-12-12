@@ -124,9 +124,23 @@ def test_geometry_without_isolated_stars_is_refused(frame):
         fit_geometry(t.assign(crowded=True), "PRISM", "WFI04")
 
 
-def test_trace_prediction_needs_both_edge_planes(frame):
+def test_trace_prediction_needs_an_edge_plane(frame):
     cut, _, _, geom = frame
     partial = Geometry(geom.element, geom.detector, dict(geom.coef), geom.rms, geom.n)
     partial.coef["blue"] = np.array([np.nan, 0.0, 0.0])
-    with pytest.raises(ValueError, match="no blue plane"):
+    partial.coef["red"] = np.array([np.nan, 0.0, 0.0])
+    with pytest.raises(ValueError, match="no blue, red plane"):
         predict_trace(cut, partial)
+
+
+@pytest.mark.parametrize("missing", ["red", "blue"])
+def test_one_edge_plane_is_completed_from_the_optical_model(frame, monkeypatch, missing):
+    """Sparse fields often give blue edges but no red ones; the other edge is one table span away."""
+    cut, _, _, geom = frame
+    stretch = (TRUTH["blue"] - TRUTH["red"]) / ELEMENTS["PRISM"].n_index
+    monkeypatch.setattr(ex, "optmodel_stretch", lambda *a, **k: stretch)
+    partial = Geometry(geom.element, geom.detector, dict(geom.coef), geom.rms, geom.n)
+    partial.coef[missing] = np.array([np.nan, 0.0, 0.0])
+    pos = predict_trace(cut, partial)
+    assert pos.y_blue == pytest.approx(cut.ypix + TRUTH["blue"], abs=0.6)
+    assert pos.y_red == pytest.approx(cut.ypix + TRUTH["red"], abs=0.6)
