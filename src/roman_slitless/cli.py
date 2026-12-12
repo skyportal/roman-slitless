@@ -1,0 +1,124 @@
+"""Command line: find exposures, cut out frames, extract spectra and write SkyPortal payloads."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+
+def _find(a):
+    from .mast import find_exposures
+
+    df = find_exposures(a.ra, a.dec, elements=tuple(e.upper() for e in a.elements), calib_level=a.level)
+    cols = ["obs_id", "filters", "calib_level", "t_mid", "t_exptime", "detector"]
+    print(df[cols].to_string(index=False) if len(df) else "no exposures")
+
+
+def _cutout(a):
+    from .l2 import l2_cutout
+
+    cut = l2_cutout(a.obs_id, a.ra, a.dec, half_x=a.half_x, half_y=a.half_y)
+    if cut is None:
+        sys.exit(f"({a.ra}, {a.dec}) is not on {a.obs_id}")
+    cut.to_fits(a.output)
+    print(f"{a.output}: {cut.sci.shape[0]} x {cut.sci.shape[1]} px, {cut.meta['NBYTES'] / 1e6:.1f} MB read")
+
+
+def _extract(a):
+    from .cutout import Cutout
+    from .pipeline import reduce_target
+    from .skyportal import analysis_results, jsonable
+
+    out = Path(a.output)
+    (out / "frames").mkdir(parents=True, exist_ok=True)
+    cutouts = [Cutout.from_fits(p) for p in a.cutout] if a.cutout else None
+    stars = pd.read_csv(a.gaia) if a.gaia else None
+    tmass = pd.read_csv(a.tmass) if a.tmass else None
+    res = reduce_target(a.ra, a.dec, elements=a.elements, obs_ids=a.obs_id, host=None if a.no_host else "legacy",
+                        bin_nm=a.bin, cutouts=cutouts, stars=stars, tmass=tmass, trace_shift=a.trace_shift)
+    for f in res.frames:
+        f.rows.to_csv(out / "frames" / f"{f.meta['obs_id']}.csv", index=False)
+    for el, c in res.combined.items():
+        c.to_csv(out / f"{el.lower()}_combined.csv", index=False)
+    summary = analysis_results(res)["results"]
+    summary["frames"] = jsonable([f.meta for f in res.frames])
+    (out / "summary.json").write_text(json.dumps(summary, indent=1, allow_nan=False))
+    if a.plot:
+        from .plot import quicklook
+
+        quicklook(res, out / "quicklook.png", title=f"{a.ra:.5f} {a.dec:+.5f}", bin_nm=a.bin)
+    for el, s in summary["elements"].items():
+        print(f"{el}: {s['nframes']} frames, median S/N per bin {s['median_snr_per_bin']}")
+    for k, v in res.failed.items():
+        print(f"failed {k}: {v}")
+
+
+def _payload(a):
+    from .skyportal import spectrum_payload
+    from .spectrum import FrameSpectrum
+
+    comb = pd.read_csv(a.combined)
+    summary = json.loads(Path(a.summary).read_text())
+    el = Path(a.combined).name.split("_")[0].upper()
+    frames = [FrameSpectrum(pd.DataFrame(), m) for m in summary["frames"] if m["element"] == el]
+    body = spectrum_payload(a.obj_id, comb, frames, a.instrument_id, a.group_ids, label=a.label)
+    print(json.dumps(body, indent=1))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="roman-slitless", description=__doc__)
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("find", help="slitless exposures covering a position")
+    s.add_argument("ra", type=float)
+    s.add_argument("dec", type=float)
+    s.add_argument("--elements", nargs="+", default=["PRISM", "GRISM"])
+    s.add_argument("--level", type=int, default=2)
+    s.set_defaults(func=_find)
+
+    s = sub.add_parser("cutout", help="write an L2 cutout read from MAST with ranged reads")
+    s.add_argument("obs_id")
+    s.add_argument("ra", type=float)
+    s.add_argument("dec", type=float)
+    s.add_argument("-o", "--output", required=True)
+    s.add_argument("--half-x", type=int, default=4096)
+    s.add_argument("--half-y", type=int, default=600)
+    s.set_defaults(func=_cutout)
+
+    s = sub.add_parser("extract", help="extract the spectrum of a point source")
+    s.add_argument("ra", type=float)
+    s.add_argument("dec", type=float)
+    s.add_argument("-o", "--output", required=True, help="output directory")
+    s.add_argument("--elements", nargs="+", default=["PRISM", "GRISM"])
+    s.add_argument("--obs-id", nargs="+", help="only these exposures")
+    s.add_argument("--cutout", nargs="+", help="use cutout FITS files instead of MAST")
+    s.add_argument("--gaia", help="Gaia CSV (id, ra, dec, mag) instead of querying the archive")
+    s.add_argument("--tmass", help="2MASS CSV (ra, dec, j_m, h_m, ph_qual) instead of querying IRSA")
+    s.add_argument("--no-host", action="store_true", help="fit a linear background only")
+    s.add_argument("--trace-shift", type=float, help="trace x offset (px) from the star-plane prediction")
+    s.add_argument("--bin", type=float, default=25.0, help="combined bin width (nm)")
+    s.add_argument("--plot", action="store_true")
+    s.set_defaults(func=_extract)
+
+    s = sub.add_parser("payload", help="SkyPortal /api/spectra JSON from an extract output")
+    s.add_argument("combined", help="<element>_combined.csv")
+    s.add_argument("summary", help="summary.json")
+    s.add_argument("--obj-id", required=True)
+    s.add_argument("--instrument-id", type=int, required=True)
+    s.add_argument("--group-ids", type=int, nargs="*", default=[])
+    s.add_argument("--label")
+    s.set_defaults(func=_payload)
+
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: py${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # --no-sync below keeps uv run from dropping the extras installed here.
+      - name: Install
+        run: uv sync --locked --all-extras
+
+      - name: Lint
+        run: uv run --no-sync ruff check src tests
+
+      # Network tests (MAST, catalogue services) are deselected by default.
+      - name: Test
+        run: uv run --no-sync pytest

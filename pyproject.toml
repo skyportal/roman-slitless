@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "roman-slitless"
+version = "0.1.0.dev0"
+description = "Point-source extraction from Roman WFI prism and grism exposures, read straight from MAST"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.11",
+    "astropy>=6.0",
+    "pandas>=2.0",
+    "requests>=2.31",
+    "lz4>=4.3",
+    "asdf>=3.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Needed to deserialize the WCS in L2 files; not needed for L1 ramps or for cutouts already on disk.
+roman = ["roman_datamodels>=0.22", "gwcs>=0.21"]
+# Detector positions for L1 exposures, which carry no WCS.
+siaf = ["pysiaf>=0.22"]
+plot = ["matplotlib>=3.8"]
+all = ["roman-slitless[roman,siaf,plot]"]
+
+[project.scripts]
+roman-slitless = "roman_slitless.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "matplotlib>=3.8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/roman_slitless"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Network tests read MAST and the catalogue services; run them with `pytest -m network`.
+addopts = "-m 'not network'"
+markers = ["network: needs MAST or catalogue access"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# zip() over arrays of one length throughout; strict= adds noise.
+ignore = ["B905"]

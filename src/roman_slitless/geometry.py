@@ -1,0 +1,264 @@
+"""Trace geometry from field stars: where a source's first-order trace lies, how it tilts and where it starts and ends.
+
+Each star's trace is located near its direct-image position, and the x offset, tilt and
+half-plateau edge rows are fitted as planes in absolute detector (x, y). The target's trace is
+then predicted from the planes at its own position.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+from scipy.ndimage import median_filter
+
+from .calib import ELEMENTS, Element
+from .cutout import Cutout
+
+BAND = 25  # rows per centroid band when tracing a star
+
+
+def _column_profile(d: np.ndarray, x: float, y: float, el: Element):
+    """Trace-window signal versus x offset for one star, in units of its own scatter (NaN off the cutout)."""
+    lo, hi = el.dx_search
+    ny, nx = d.shape
+    r0, r1 = max(int(y) + el.rows[0], 0), min(int(y) + el.rows[1], ny)
+    if r1 - r0 < 0.5 * (el.rows[1] - el.rows[0]):
+        return None
+    cols = np.arange(int(round(x)) + lo, int(round(x)) + hi + 1)
+    inside = (cols >= 0) & (cols < nx)
+    if inside.sum() < 0.5 * len(cols):
+        return None
+    s = d[r0:r1, cols[inside]]
+    # A median over rows keeps a trace (most of the window) and drops compact zeroth orders and spikes.
+    p = np.full(len(cols), np.nan)
+    p[inside] = np.nanmedian(s - np.nanmedian(s, axis=1, keepdims=True), axis=0)
+    mad = 1.4826 * np.nanmedian(np.abs(p - np.nanmedian(p)))
+    if not (np.isfinite(mad) and mad > 0):
+        return None
+    return (p - np.nanmedian(p)) / mad
+
+
+SLOPES = np.arange(-0.03, 0.0301, 0.001)
+
+
+def seed_dx(d: np.ndarray, xs, ys, el: Element, x0: int = 0, slopes=SLOPES):
+    """Trace x offset as a + b * (x_abs - 2044.5): the line (a, b) along which stars' column profiles stack best."""
+    lo, hi = el.dx_search
+    profs, xa = [], []
+    for x, y in zip(xs, ys):
+        p = _column_profile(d, x, y, el)
+        if p is not None:
+            profs.append(np.clip(np.nan_to_num(p), 0, 20))
+            xa.append(x + x0 - 2044.5)
+    if len(profs) < 3:
+        return None
+    profs, xa = np.array(profs), np.array(xa)
+    offs = np.arange(lo, hi + 1)
+    best = (-np.inf, 0.0, 0.0)
+    for b in slopes:
+        idx = np.rint(offs[None, :] + b * xa[:, None]).astype(int) - lo
+        ok = (idx >= 0) & (idx < profs.shape[1])
+        score = np.where(ok, np.take_along_axis(profs, np.clip(idx, 0, profs.shape[1] - 1), axis=1), 0).sum(0)
+        k = int(np.argmax(score))
+        if score[k] > best[0]:
+            best = (score[k], float(offs[k]), float(b))
+    return best[1], best[2]
+
+
+def trace_line(d: np.ndarray, xc: float, rows: np.ndarray, half: int = 8, nsig: float = 6.0):
+    """Linear fit x = c0 * row + c1 to the centroid of a trace near column xc, or None."""
+    ny, nx = d.shape
+    lo, hi = int(round(xc)) - half, int(round(xc)) + half + 1
+    if lo < 0 or hi > nx:
+        return None
+    pts = []
+    for ya in range(max(rows[0], 0), min(rows[-1], ny) - BAND, BAND):
+        pr = np.nanmedian(d[ya:ya + BAND, lo:hi], axis=0)
+        if np.isfinite(pr).sum() < half:
+            continue
+        pr = np.nan_to_num(pr - np.nanmedian(pr))
+        i = int(np.argmax(pr))
+        mad = 1.4826 * np.median(np.abs(pr - np.median(pr)))
+        if 2 <= i < len(pr) - 2 and pr[i] > nsig * max(mad, 1e-6):
+            s = np.clip(pr[i - 2:i + 3], 0, None)
+            pts.append((ya + BAND / 2, lo + i - 2 + (np.arange(5) * s).sum() / s.sum()))
+    pts = np.array(pts)
+    if len(pts) < 4:
+        return None
+    k = np.abs(pts[:, 1] - np.median(pts[:, 1])) < 3
+    if k.sum() < 4:
+        return None
+    c = np.polyfit(pts[k, 0], pts[k, 1], 1)
+    for _ in range(3):
+        k = np.abs(pts[:, 1] - np.polyval(c, pts[:, 0])) < 1.0
+        if k.sum() < 4:
+            return None
+        c = np.polyfit(pts[k, 0], pts[k, 1], 1)
+    return c
+
+
+def box_profile(d: np.ndarray, line, rows: np.ndarray, half: int = 6, side=(8, 16)) -> np.ndarray:
+    """Counts per row in a +-half box on the trace, minus the median of side bands side[0]..side[1] px out."""
+    out = np.full(len(rows), np.nan)
+    ny, nx = d.shape
+    for k, r in enumerate(rows):
+        x = int(round(np.polyval(line, r)))
+        if not (0 <= r < ny) or x - side[1] < 0 or x + side[1] + 1 > nx:
+            continue
+        bg = np.nanmedian(np.r_[d[r, x - side[1]:x - side[0]], d[r, x + side[0] + 1:x + side[1] + 1]])
+        out[k] = np.nansum(d[r, x - half:x + half + 1]) - (2 * half + 1) * bg
+    return out
+
+
+def edge_crossings(prof: np.ndarray, rows: np.ndarray, el: Element):
+    """Rows (top, bottom) where the trace falls to half its plateau level; NaN where not found."""
+    pr = median_filter(np.nan_to_num(prof), el.smooth)
+    if not np.any(pr > 0):
+        return np.nan, np.nan
+    on = np.where(pr > 0.2 * np.nanmax(pr))[0]
+    a, b = el.plateau
+
+    def cross(i_from, step, plateau):
+        if not np.isfinite(plateau) or plateau <= 0:
+            return np.nan
+        i = i_from
+        while 0 <= i < len(pr) and 0 <= i - step < len(pr):
+            if pr[i] < plateau / 2:
+                j = i - step
+                if pr[j] == pr[i]:
+                    return float(rows[i])
+                return rows[j] + (pr[j] - plateau / 2) / (pr[j] - pr[i]) * (rows[i] - rows[j])
+            i += step
+        return np.nan
+
+    top, bot = on.max(), on.min()
+    yt = cross(top - a, 1, np.median(pr[max(top - b, 0):max(top - a, 1)])) if top < len(pr) - 3 else np.nan
+    yb = cross(bot + a, -1, np.median(pr[bot + a:bot + b])) if bot > 2 else np.nan
+    return yt, yb
+
+
+def isolation(d: np.ndarray, line, rows: np.ndarray) -> float:
+    """Brightest side column (10-16 px out) relative to the trace peak, median over the trace rows."""
+    ny, nx = d.shape
+    rr = rows[(rows >= 0) & (rows < ny)]
+    xt = np.rint(np.polyval(line, rr)).astype(int)
+    ok = (xt - 16 >= 0) & (xt + 17 <= nx)
+    if ok.sum() < 10:
+        return np.nan
+    # Columns follow the tilted trace, which can move tens of pixels along a grism trace.
+    strip = d[rr[ok][:, None], xt[ok][:, None] + np.arange(-16, 17)[None, :]]
+    side = np.nanmedian(strip, axis=0)
+    side = side - np.nanmedian(np.r_[side[:4], side[-4:]])
+    peak = np.nanmax(side[13:20])
+    return float(np.nanmax(np.r_[side[:7], side[-7:]]) / peak) if peak > 0 else np.nan
+
+
+def star_traces(cut: Cutout, xs, ys, element: str | None = None, mags=None, isolation_mag: float = 2.5) -> pd.DataFrame:
+    """Trace offset, tilt and edges of every star whose trace window lies in the cutout.
+
+    xs, ys: direct positions in cutout pixels. mags, if given, also flag stars with a brighter
+    (or less than `isolation_mag` fainter) neighbour whose trace could overlap. The x offset
+    drifts by tens of pixels across a detector, so a first pass seeded by `seed_dx` feeds a
+    plane that places the search window for the second.
+    """
+    el = ELEMENTS[(element or cut.element).upper()]
+    d = np.where(cut.good(), cut.sci, np.nan)
+    ny, nx = d.shape
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    mags = np.full(len(xs), np.nan) if mags is None else np.asarray(mags, float)
+    inside = np.where((xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny))[0]
+    bright = inside[np.argsort(np.nan_to_num(mags[inside], nan=99))[:80]]
+    seed = seed_dx(d, xs[bright], ys[bright], el, cut.x0)
+    if seed is None:
+        return pd.DataFrame()
+    t = _measure(d, xs, ys, mags, seed[0] + seed[1] * (xs + cut.x0 - 2044.5), el, isolation_mag)
+    good = t[(t.isolation < 0.1) & ~t.crowded] if len(t) else t
+    if len(good) >= 4:
+        c, _, _ = _plane(good.x.values + cut.x0, good.y.values + cut.y0, good.dx.values, min_n=4)
+        pred = c[0] + c[1] * (xs + cut.x0 - 2044.5) + c[2] * (ys + cut.y0 - 2044.5)
+        t = _measure(d, xs, ys, mags, pred, el, isolation_mag)
+    if len(t):
+        t["xabs"], t["yabs"] = t.x + cut.x0, t.y + cut.y0
+    return t
+
+
+def _measure(d, xs, ys, mags, dx_pred, el: Element, isolation_mag: float) -> pd.DataFrame:
+    ny, nx = d.shape
+    rows_len = el.rows[1] - el.rows[0]
+    res = []
+    for k, (x, y, m, dxp) in enumerate(zip(xs, ys, mags, dx_pred)):
+        r0, r1 = max(int(y) + el.rows[0], 0), min(int(y) + el.rows[1], ny)
+        # Clipped windows still give the offset and tilt; edge_crossings rejects a truncated edge.
+        if r1 - r0 < 0.6 * rows_len or not (20 <= x + dxp < nx - 20):
+            continue
+        crowded = False
+        if np.isfinite(m):
+            near = (np.abs(xs - x) < 25) & (np.abs(ys - y) < rows_len) & (mags < m + isolation_mag)
+            crowded = bool(near.sum() > 1)
+        rows = np.arange(r0, r1)
+        line = trace_line(d, x + dxp, rows)
+        if line is None:
+            continue
+        prof = box_profile(d, line, rows, el.box)
+        top, bot = edge_crossings(prof, rows, el)
+        blue, red = (top, bot) if el.blue_up else (bot, top)
+        res.append(dict(index=k, x=x, y=y, mag=m, dx=float(np.polyval(line, y) - x), tilt=float(line[0]),
+                        blue=blue - y, red=red - y, length=abs(top - bot), flux=float(np.nansum(prof)),
+                        isolation=isolation(d, line, rows), crowded=crowded))
+    return pd.DataFrame(res)
+
+
+def _plane(x, y, v, clip: float = 3.0, min_n: int = 6):
+    """Clipped least-squares plane v = a + b x + c y (constant when there are few points), with rms and n."""
+    ok = np.isfinite(v)
+    x, y, v = x[ok], y[ok], v[ok]
+    if len(v) == 0:
+        return np.array([np.nan, 0.0, 0.0]), np.nan, 0
+    if len(v) < min_n:
+        med = np.median(v)
+        return np.array([med, 0.0, 0.0]), float(np.std(v)) if len(v) > 1 else np.nan, len(v)
+    keep = np.ones(len(v), bool)
+    for _ in range(4):
+        A = np.c_[np.ones(keep.sum()), x[keep] - 2044.5, y[keep] - 2044.5]
+        c, *_ = np.linalg.lstsq(A, v[keep], rcond=None)
+        r = v - (c[0] + c[1] * (x - 2044.5) + c[2] * (y - 2044.5))
+        rms = 1.4826 * np.median(np.abs(r[keep]))
+        new = np.abs(r) < clip * max(rms, 1e-3)
+        if new.sum() < min_n or np.array_equal(new, keep):
+            break
+        keep = new
+    return c, float(np.std(r[keep])), int(keep.sum())
+
+
+@dataclass
+class Geometry:
+    """Planes in absolute detector (x, y) for the trace x offset, tilt and edge rows relative to the direct row."""
+
+    element: str
+    detector: str
+    coef: dict = field(default_factory=dict)
+    rms: dict = field(default_factory=dict)
+    n: dict = field(default_factory=dict)
+
+    def at(self, xabs: float, yabs: float) -> dict:
+        return {k: float(c[0] + c[1] * (xabs - 2044.5) + c[2] * (yabs - 2044.5)) for k, c in self.coef.items()}
+
+    def summary(self) -> dict:
+        return {k: dict(n=self.n[k], rms=round(self.rms[k], 4) if np.isfinite(self.rms[k]) else None)
+                for k in self.coef}
+
+
+def fit_geometry(traces: pd.DataFrame, element: str, detector: str) -> Geometry:
+    """Fit the trace planes to isolated stars with plausible lengths."""
+    el = ELEMENTS[element.upper()]
+    if traces.empty:
+        raise ValueError("no star traces to fit the geometry")
+    t = traces[(traces.isolation < el.isolation[1]) & ~traces.crowded]
+    # One measured edge is still useful (grism blue edges are often lost in the noise).
+    good_len = t.length.between(*el.length) | t.length.isna()
+    g = Geometry(element.upper(), detector.upper())
+    for key, sel in (("dx", t), ("tilt", t), ("blue", t[good_len]), ("red", t[good_len])):
+        g.coef[key], g.rms[key], g.n[key] = _plane(sel.xabs.values, sel.yabs.values, sel[key].values)
+    return g

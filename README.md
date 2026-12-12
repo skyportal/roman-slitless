@@ -1,0 +1,105 @@
+# roman-slitless
+
+Point-source (supernova) spectra from Roman WFI prism and grism exposures, read straight from MAST.
+
+The package needs no full-file downloads. L2 `_cal.asdf` and L1 `_uncal.asdf` arrays are stored in
+4 MiB LZ4 chunks, so a cutout fetches the YAML tree, the block index and the chunks holding its rows
+through ranged GETs on MAST's pre-signed S3 URLs. A 1200-row full-width L2 cutout reads about 40 MB
+of a 207 MB file, in about 15 s.
+
+## Install
+
+```bash
+uv sync --extra roman --extra plot
+```
+
+The `roman` extra (roman_datamodels, gwcs) is needed to read L2 WCS. `siaf` (pysiaf) places
+targets on L1 exposures, which carry no WCS.
+
+## Use
+
+```bash
+uv run roman-slitless find 243.8978 57.7320
+uv run roman-slitless extract 243.8978 57.7320 --elements PRISM -o out/2026wpy --plot
+uv run roman-slitless payload out/2026wpy/prism_combined.csv out/2026wpy/summary.json --obj-id 2026wpy --instrument-id 1201
+```
+
+`extract` writes per-exposure row tables (`frames/<obs_id>.csv`), a combined spectrum per element
+(`<element>_combined.csv`, 25 nm bins) and `summary.json` (geometry, flux tie and trace
+diagnostics per exposure). `payload` prints a SkyPortal `POST /api/spectra` body in Å and
+erg s⁻¹ cm⁻² Å⁻¹.
+
+From Python:
+
+```python
+from roman_slitless import reduce_target
+
+res = reduce_target(243.8978, 57.7320, elements=["PRISM"])
+res.combined["PRISM"]      # wavelength_nm, flam, flam_err (W m^-2 nm^-1), nframes
+res.frames[0].meta         # per-exposure diagnostics
+```
+
+## Method
+
+For each exposure:
+
+1. **Trace geometry from field stars.** Gaia stars on the same cutout are traced. The trace x
+   offset, tilt and half-plateau blue and red edge rows are fitted as planes in detector (x, y).
+   The planes are measured relative to the WCS positions, so a WCS offset common to the frame
+   cancels.
+2. **Cross-dispersion profile.** The de-tilted profiles of the brightest isolated stars are
+   stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
+   defines stellar trace fluxes.
+3. **Per-row extraction.** Each row of the target's trace is fitted, weighted by ERR, with that
+   profile, optionally a host profile, and a linear background. The trace centre is refined from
+   the target's own trace when at least three 15-row bands detect it. A refinement that runs to
+   the ±2 px limit has locked onto a host or neighbour, so it is ignored.
+4. **Wavelengths.** The CRDS absflux table is mapped onto rows between the target's own
+   half-plateau edges when it is bright enough. Otherwise the edges come from the star planes, and
+   the grism stretch from the CRDS optical model when star blue edges are scarce.
+5. **Flux.** Per-row counts are divided by the CRDS sensitivity per row. A 2MASS tie then
+   compares synthetic J and H of 2MASS stars' traces in the same frame with their catalogue
+   magnitudes, applied as a factor linear in wavelength. Raw CRDS fluxes are 0.4–0.7 mag faint.
+   Frames with no usable 2MASS star take the typical offsets in `calib.DEFAULT_TIE`.
+6. **Host.** With `host="legacy"`, a Legacy Surveys DR9 z-band cutout is resampled onto the
+   Roman grid and summed along detector y. The result is the host's cross-dispersion profile.
+
+## Checks against hand reductions
+
+The hand reductions were done for the same exposures, and their spectra were posted to SkyPortal.
+
+| Target | Data | Package | Hand reduction |
+|---|---|---|---|
+| SN 2026wpy (IIP) | prism 149 s, WFI04, live from MAST | J 21.03, H 21.40; bins within 3% | J 21.00, H 21.36 |
+| SN 2026wpy | grism 149 s, WFI04 | J 21.15, H 21.61 (S/N 7) | scaled to the prism |
+| SN 2026zjg (Ia, bright host) | prism 149 s, WFI17 | J 19.69, H 19.73 (LS host) | J 19.84 with a 2-D host model; 19.37 without |
+| SN 2026aaqg (Ia, J 21.8 on a bright host) | grism 6 × 98 s, WFI11/12 | not reproduced | J 21.83 ± 0.09 |
+
+The 2MASS ties agree with the hand values: prism dJ 0.62, dH 0.70; grism dJ 0.58–0.66.
+
+## Limitations
+
+- **Targets fainter than their host.** The trace centre then has to come from imaging, because
+  the fit follows the host. Pass `trace_shift` (px) or a position measured on Roman imaging.
+  SN 2026aaqg needed a per-frame SN offset measured on F146, plus the profile of a star 7″ away.
+  With one offset for all six frames the red half of its spectrum is lost.
+- **Host profiles are one-dimensional and grey.** The z-band profile does not change with
+  wavelength. For SN 2026zjg the SN fluxes come out 0.15 (J) to 0.4 (H) mag brighter than with a
+  2-D host model.
+- **Doubled frames.** Some exposures show doubled sources (a pointing jump during the
+  exposure), for example three of nine 2026aaqg frames and the 98 s frames of visit 1022. They are
+  not detected automatically.
+- **WCS.** Exposures from the 1022 visit at MJD 61304.4 have an L2 WCS off by about 195″. The
+  target then lands on the wrong pixels, and nothing here detects it.
+- **L1 ramps.** `l1.py` and `ramp.py` read and fit raw ramps, but `reduce_target` uses L2 only.
+  An L1 cutout has no WCS, so stars and the target must be placed with `siaf.py`. Their catalogue
+  must then carry `xabs`/`yabs`. L1 pixels include the 4-pixel reference border, so they are L2
+  pixels plus 4.
+- **The SIAF version moves L1 positions.** pysiaf 0.25 and 0.30 put 2026amqt about 6 rows
+  apart on WFI11. Refine predicted positions with stars rather than fixed offsets.
+
+## SkyPortal
+
+`skyportal.spectrum_payload` builds the `/api/spectra` body. `skyportal.analysis_results` builds the
+`{results, plots}` summary an analysis-service callback returns. The callback contract has no
+spectra field, so a bridge must post spectra through the API.
