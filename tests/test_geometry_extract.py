@@ -130,3 +130,30 @@ def test_trace_prediction_needs_both_edge_planes(frame):
     partial.coef["blue"] = np.array([np.nan, 0.0, 0.0])
     with pytest.raises(ValueError, match="no blue plane"):
         predict_trace(cut, partial)
+
+
+def test_unflagged_negative_pixel_on_the_trace_is_clipped(frame):
+    """An unflagged -1 DN/s pixel on the trace core (like those on WFI04/WFI17 L2 frames) must not drag the row down."""
+    cut, _, t, geom = frame
+    prof = cross_profile(cut, t)
+    pos = refine_trace(cut, predict_trace(cut, geom), prof)
+    r = int(round(cut.ypix))                       # a mid-trace row
+    bad = cut.sci.copy()
+    bad[r, int(round(pos.x(r)))] = -1.0            # 20 sigma low, DQ left at 0
+    hit = type(cut)(bad, cut.err, cut.dq, cut.x0, cut.y0, cut.xpix, cut.ypix, cut.meta, cut.header)
+    clean = extract_rows(cut, pos, prof, rows=np.array([r]))
+    clipped = extract_rows(hit, pos, prof, rows=np.array([r]))
+    raw = extract_rows(hit, pos, prof, rows=np.array([r]), neg_clip=None)
+    assert clipped.nclip[0] == 1 and clean.nclip[0] == 0
+    assert clipped.counts[0] == pytest.approx(clean.counts[0], abs=3 * clean.counts_err[0])
+    assert raw.counts[0] < clean.counts[0] - 3 * clean.counts_err[0]
+
+
+def test_negative_clip_leaves_clean_rows_alone(frame):
+    cut, _, t, geom = frame
+    prof = cross_profile(cut, t)
+    pos = refine_trace(cut, predict_trace(cut, geom), prof)
+    a = extract_rows(cut, pos, prof)
+    b = extract_rows(cut, pos, prof, neg_clip=None)
+    assert (a.nclip == 0).all()
+    assert np.allclose(a.counts, b.counts, equal_nan=True)
