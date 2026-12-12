@@ -163,11 +163,19 @@ def optmodel_stretch(element: str, detector: str, x: float, y: float) -> float:
     def dy(a):
         return 100 * sum(np.sum(ids[i] * pw) * a ** i for i in range(n))
 
+    # The prism model is a polynomial in log10(lambda / wl_reference) (wl_transform: log),
+    # the grism in lambda - wl_reference.
+    def a_of(w_nm):
+        if om.get("wl_transform") == "log":
+            return np.log10(w_nm / 1000 / om["wl_reference"])
+        return w_nm / 1000 - om["wl_reference"]
+
     tab = load_absflux(element, detector)
     i_blue, i_red = edge_indices(element, detector)
-    i0 = max(i_blue, 0)
-    (w0, w1), _ = tab.at([i0, i_red])
-    return float(abs(dy(w1 / 1000 - om["wl_reference"]) - dy(w0 / 1000 - om["wl_reference"])) / (i_red - i0))
+    # Edge indices can sit half a pixel beyond the table (prism i_red = 194.5 of 195 entries), where at() is NaN.
+    i0, i1 = max(i_blue, 0), min(i_red, tab.n - 1)
+    (w0, w1), _ = tab.at([i0, i1])
+    return float(abs(dy(a_of(w1)) - dy(a_of(w0))) / (i1 - i0))
 
 
 @dataclass

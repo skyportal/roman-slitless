@@ -73,3 +73,27 @@ def test_optmodel_stretch_for_a_linear_dispersion(monkeypatch):
     s = optmodel_stretch("GRISM", "WFI11", 1000.0, 3000.0)
     assert isinstance(s, float)
     assert s == pytest.approx(90 * (w1 - w0) / 1000 / i_red)
+
+
+def test_optmodel_stretch_prism_uses_log_wavelength_and_stays_on_the_table(monkeypatch):
+    """Prism: dy is a polynomial in log10(lambda / wl_reference); i_red = 194.5 lies half a pixel past 195 entries."""
+    ids = np.zeros((6, 6, 6))
+    ids[1, 0, 0] = 0.9
+    om = {"wl_reference": 1.2, "wl_transform": "log", "orders": {"1": {"ids_ijk_coeff": ids.tolist()}}}
+    model = {"optical_model": om,
+             "detector_model": {"xy_centers": {4: [0.0, 0.0]}}}
+    tab = flat_absflux("PRISM", "WFI04")
+    monkeypatch.setattr(calib, "_optmodel", lambda element: model)
+    monkeypatch.setattr(calib, "load_absflux", lambda *a, **k: tab)
+    s = optmodel_stretch("PRISM", "WFI04", 2044.5, 2044.5)
+    i0, i1 = 3.5, tab.n - 1
+    (w0, w1), _ = tab.at([i0, i1])
+    assert np.isfinite(s)
+    assert s == pytest.approx(90 * np.log10(w1 / w0) / (i1 - i0))
+
+
+def test_nan_fallback_does_not_blank_measured_edges():
+    from roman_slitless.extract import solve_rows
+    bad = RowSolution("PRISM", "WFI11", np.nan, 3.5, np.nan)
+    sol, src = solve_rows("PRISM", "WFI11", 2287.0, 2095.0, bad)
+    assert src == "edges" and np.isfinite(sol.stretch)
