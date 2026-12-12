@@ -79,6 +79,19 @@ The hand reductions were done for the same exposures, and their spectra were pos
 
 The 2MASS ties agree with the hand values: prism dJ 0.62, dH 0.70; grism dJ 0.58–0.66.
 
+The two prism hand reductions are the spectra behind TNS reports:
+
+| Target | TNS | SkyPortal (Orcus) | Report |
+|---|---|---|---|
+| SN 2026wpy | [2026wpy](https://www.wis-tns.org/object/2026wpy) | [2026wpy](https://orcusgate.org/source/2026wpy) | Classification SN II, z ≈ 0.07, from `r0102206124001002001_0001_wfi04_prism` (2026-12-11). As of 2026-12-11 this was the only TNS classification with instrument Roman-WFI. |
+| SN 2026zjg | [2026zjg](https://www.wis-tns.org/object/2026zjg) | [2026zjg](https://orcusgate.org/source/2026zjg) | SN Ia at ~+30 d, z = 0.07, from `r0102206123001002001_0001_wfi17_prism` (best CSP-II match LSQ12gdj +33 d) |
+
+The hand reduction (box extraction, trace offsets set by hand, GROUND absflux) ties the flux to the same-visit Roman imaging instead of 2MASS:
+- It compares synthetic photometry with each filter's image in the same strip.
+- Prism/imaging for 2026wpy is 0.59–0.71 (F087–F158).
+- On ~100 bright isolated stars on WFI14 it is 0.72 (F087) and 0.60 (F158) once the box is wide enough.
+- So raw CRDS fluxes come out 0.35–0.55 mag faint, close to the 2MASS ties above, with no extra loss at the blue end.
+
 ## Limitations
 
 - **Targets fainter than their host.** The trace centre then has to come from imaging, because
@@ -105,6 +118,14 @@ The 2MASS ties agree with the hand values: prism dJ 0.62, dH 0.70; grism dJ 0.58
   pixels plus 4.
 - **The SIAF version moves L1 positions.** pysiaf 0.25 and 0.30 put 2026amqt about 6 rows
   apart on WFI11. Refine predicted positions with stars rather than fixed offsets.
+
+- **Unflagged bad pixels.** L2 frames carry strongly negative pixels with DQ DO_NOT_USE unset (on
+  the 2026wpy and 2026zjg traces: -1.0 and -1.3 DN/s against ERR ~0.07). `extract_rows` drops
+  pixels more than `neg_clip` (8) sigma below the first fit and refits the row; `nclip` counts them.
+- **Faint targets at the blue end.** Below ~1 µm the sensitivity is lowest, so a background error of a
+  few 0.01 DN/s per row becomes 0.2–0.4 µJy. On WFI14, side-band backgrounds 8–80 px out bias
+  targets fainter than ~3 µJy by that much, and in either direction depending on crowding.
+  A background fitted close to the trace (as here, ±12 px) is the least affected.
 
 ## SkyPortal
 

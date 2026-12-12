@@ -186,8 +186,16 @@ def refine_trace(cut: Cutout, pos: TracePosition, profile: CrossProfile, host=No
 
 
 def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=None, host=None,
-                 model: str | None = None, window: tuple[int, int] | None = None) -> pd.DataFrame:
-    """Per-row fit of the target's flux (DN/s in the +-box convention), its error and the fit quality."""
+                 model: str | None = None, window: tuple[int, int] | None = None,
+                 neg_clip: float | None = 8.0) -> pd.DataFrame:
+    """Per-row fit of the target's flux (DN/s in the +-box convention), its error and the fit quality.
+
+    neg_clip: after a first fit, pixels more than neg_clip sigma (scaled by the row's robust residual spread)
+    BELOW the model are dropped and the row refitted. L2 frames carry unflagged, strongly negative
+    pixels (seen on WFI04 and WFI17; e.g. -1 DN/s against ERR 0.07 on the 2026wpy trace), and one of
+    them on the trace core pulls that row's flux far down. The clip is one-sided so that a source
+    brighter than the profile model is never trimmed. None turns it off. `nclip` counts dropped pixels.
+    """
     el = ELEMENTS[cut.element]
     dmodel, dwin = default_model(host)
     model, (lo, hi) = model or dmodel, window or dwin
@@ -199,7 +207,7 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
     out = []
     for r in rows:
         rec = dict(row=int(r) + cut.y0, xc=np.nan, counts=np.nan, counts_err=np.nan, chi2r=np.nan, host=np.nan,
-                   frac=float(pos.frac(r)))
+                   frac=float(pos.frac(r)), nclip=0)
         xc = float(pos.x(r))
         cols = np.arange(int(round(xc)) + lo, int(round(xc)) + hi + 1)
         if not (0 <= r < ny) or cols[0] < 0 or cols[-1] >= nx:
@@ -215,6 +223,16 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
             continue
         cf, cov, chi2 = _wls(A[ok], dd[ok], ee[ok])
         chi2r = chi2 / max(ok.sum() - A.shape[1], 1)
+        if neg_clip is not None:
+            z = (dd - A @ cf) / ee
+            # Scale by a robust spread: the outlier itself inflates chi2r and would hide itself.
+            z = z / max(1.4826 * float(np.median(np.abs(z[ok]))), 1.0)
+            low = ok & (z < -neg_clip)
+            if low.any() and (ok & ~low).sum() >= max(12, A.shape[1] + 4):
+                ok = ok & ~low
+                rec["nclip"] = int(low.sum())
+                cf, cov, chi2 = _wls(A[ok], dd[ok], ee[ok])
+                chi2r = chi2 / max(ok.sum() - A.shape[1], 1)
         rec.update(xc=xc + cut.x0, counts=cf[0], counts_err=float(np.sqrt(cov[0, 0] * max(chi2r, 1.0))), chi2r=chi2r)
         if host is not None and "host" in model:
             rec["host"] = cf[1]
