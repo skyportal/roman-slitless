@@ -43,12 +43,12 @@ res.frames[0].meta         # per-exposure diagnostics
 
 For each exposure:
 
-1. **Trace geometry from field stars.** Gaia stars on the same cutout are traced. The trace x
-   offset, tilt and half-plateau blue and red edge rows are fitted as planes in detector (x, y).
-   The planes are measured relative to the WCS positions, so a WCS offset common to the frame
-   cancels. A frame whose stars show a second image across the dispersion (a pointing jump
-   during the exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it
-   anyway.
+1. **Trace geometry from field stars.** Gaia DR3 stars on the same cutout are traced (from the
+   ESA archive, or IRSA's copy when ESA does not answer with a table). The trace x offset, tilt
+   and half-plateau blue and red edge rows are fitted as planes in detector (x, y). The planes
+   are measured relative to the WCS positions, so a WCS offset common to the frame cancels. A
+   frame whose stars show a second image across the dispersion (a pointing jump during the
+   exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it anyway.
 2. **Cross-dispersion profile.** The de-tilted profiles of the brightest isolated stars are
    stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
    defines stellar trace fluxes.

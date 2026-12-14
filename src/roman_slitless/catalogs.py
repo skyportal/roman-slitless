@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import logging
+import re
 
 import numpy as np
 import pandas as pd
@@ -12,20 +14,46 @@ GAIA_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
 IRSA_TAP = "https://irsa.ipac.caltech.edu/TAP/sync"
 LS_CUTOUT = "https://www.legacysurvey.org/viewer/fits-cutout"
 
+log = logging.getLogger(__name__)
 
-def _tap_csv(url: str, query: str) -> pd.DataFrame:
-    r = requests.get(url, params=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query), timeout=300)
+
+class CatalogError(RuntimeError):
+    """A catalogue service answered, but not with a table."""
+
+
+def _tap_csv(url: str, query: str, timeout: float = 300) -> pd.DataFrame:
+    r = requests.get(url, params=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query), timeout=timeout)
     r.raise_for_status()
+    # Maintenance pages (HTML) and TAP errors (VOTable) both come back with status 200.
+    if r.text.lstrip()[:1] == "<":
+        m = (re.search(r'QUERY_STATUS"\s+value="ERROR"[^>]*>([^<]*)', r.text)
+             or re.search(r"<title>([^<]*)", r.text, re.I))
+        why = " ".join(m.group(1).split()) if m else r.headers.get("content-type", "markup")
+        raise CatalogError(f"{url.split('/')[2]} returned no table: {why}")
     return pd.read_csv(io.StringIO(r.text))
 
 
+# ESA's archive first, then IRSA's copy of the same DR3 table.
+_GAIA_COLS = "SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp FROM "
+_CIRCLE = "CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius}))"
+GAIA_SERVICES = (
+    (GAIA_TAP, _GAIA_COLS + f"gaiadr3.gaia_source WHERE 1={_CIRCLE} AND phot_g_mean_mag < {{gmax}}"),
+    (IRSA_TAP, _GAIA_COLS + f"gaia_dr3_source WHERE {_CIRCLE} = 1 AND phot_g_mean_mag < {{gmax}}"),
+)
+
+
 def gaia(ra: float, dec: float, radius_deg: float = 0.2, gmax: float = 20.0) -> pd.DataFrame:
-    """Gaia DR3 sources with columns id, ra, dec, mag (G), bp_rp."""
-    q = ("SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source "
-         f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius_deg})) "
-         f"AND phot_g_mean_mag < {gmax}")
-    g = _tap_csv(GAIA_TAP, q)
-    return g.rename(columns={"source_id": "id", "phot_g_mean_mag": "mag"})
+    """Gaia DR3 sources with columns id, ra, dec, mag (G), bp_rp, from the first service that answers."""
+    errors = []
+    for url, query in GAIA_SERVICES:
+        try:
+            g = _tap_csv(url, query.format(ra=ra, dec=dec, radius=radius_deg, gmax=gmax), timeout=120)
+        except (requests.RequestException, CatalogError) as ex:
+            log.warning("Gaia query failed (%s); trying the next service", ex)
+            errors.append(str(ex))
+            continue
+        return g.rename(columns={"source_id": "id", "phot_g_mean_mag": "mag"})
+    raise CatalogError("no Gaia service answered: " + "; ".join(errors))
 
 
 def tmass(ra: float, dec: float, radius_deg: float = 0.2) -> pd.DataFrame:
