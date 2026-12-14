@@ -53,9 +53,10 @@ For each exposure:
    stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
    defines stellar trace fluxes.
 3. **Per-row extraction.** Each row of the target's trace is fitted, weighted by ERR, with that
-   profile, optionally a host profile, and a linear background. The trace centre is refined from
-   the target's own trace when at least three 15-row bands detect it. A refinement that runs to
-   the ±2 px limit has locked onto a host or neighbour, so it is ignored.
+   profile, optionally a host profile, and a linear background. Flagged bad pixels are left out,
+   and a row missing a pixel within 2.5 px of the trace centre is dropped. The trace centre is
+   refined from the target's own trace when at least three 15-row bands detect it. A refinement
+   that runs to the ±2 px limit has locked onto a host or neighbour, so it is ignored.
 4. **Wavelengths.** The CRDS absflux table is mapped onto rows between the target's own
    half-plateau edges when it is bright enough. Otherwise the edges come from the star planes, and
    the grism stretch from the CRDS optical model when star blue edges are scarce.
@@ -72,9 +73,9 @@ The hand reductions were done for the same exposures, and their spectra were pos
 
 | Target | Data | Package | Hand reduction |
 |---|---|---|---|
-| SN 2026wpy (IIP) | prism 149 s, WFI04, live from MAST | J 21.03, H 21.40; bins within 3% | J 21.00, H 21.36 |
-| SN 2026wpy | grism 149 s, WFI04 | J 21.15, H 21.61 (S/N 7) | scaled to the prism |
-| SN 2026zjg (Ia, bright host) | prism 149 s, WFI17 | J 19.69, H 19.73 (LS host) | J 19.84 with a 2-D host model; 19.37 without |
+| SN 2026wpy (IIP) | prism 149 s, WFI04, live from MAST | J 21.01, H 21.40; bins within 3% | J 21.00, H 21.36 |
+| SN 2026wpy | grism 149 s, WFI04 | J 21.20, H 21.72 (S/N 4 per 25 nm bin) | scaled to the prism |
+| SN 2026zjg (Ia, bright host) | prism 149 s, WFI17 | J 19.71, H 19.73 (LS host) | J 19.84 with a 2-D host model; 19.37 without |
 | SN 2026aaqg (Ia, J 21.8 on a bright host) | grism 6 × 98 s, WFI11/12 | not reproduced | J 21.83 ± 0.09 |
 
 The 2MASS ties agree with the hand values: prism dJ 0.62, dH 0.70; grism dJ 0.58–0.66.
@@ -119,9 +120,14 @@ The hand reduction (box extraction, trace offsets set by hand, GROUND absflux) t
 - **The SIAF version moves L1 positions.** pysiaf 0.25 and 0.30 put 2026amqt about 6 rows
   apart on WFI11. Refine predicted positions with stars rather than fixed offsets.
 
-- **Unflagged bad pixels.** L2 frames carry strongly negative pixels with DQ DO_NOT_USE unset (on
-  the 2026wpy and 2026zjg traces: -1.0 and -1.3 DN/s against ERR ~0.07). `extract_rows` drops
-  pixels more than `neg_clip` (8) sigma below the first fit and refits the row; `nclip` counts them.
+- **Bad pixels without DO_NOT_USE.** Many bad L2 pixels are flagged only HOT, NO_GAIN_VALUE,
+  UNRELIABLE_SLOPE or OTHER_BAD_PIXEL: 13-39% of these sit more than 8σ from their neighbours,
+  against 0.2% of unflagged pixels. `cutout.BAD_DQ` masks them along with DO_NOT_USE: 0.4-0.7%
+  of pixels on the 2026wpy, 2026zjg and 2026aaqg frames, dropping 0.4-3.4% of trace rows.
+  Unflagged pixels more than `neg_clip` (8) σ below the first fit are dropped and the row
+  refitted; `nclip` counts them. On those frames the mask removes every pixel the clip used to
+  catch. DEAD, LOW_QE, NONLINEAR, NO_FLAT_FIELD and NO_LIN_CORR pixels are mostly bad too, but
+  almost all also carry one of the four masked flags (0.02% of pixels do not).
 - **Faint targets at the blue end.** Below ~1 µm the sensitivity is lowest, so a background error of a
   few 0.01 DN/s per row becomes 0.2–0.4 µJy. On WFI14, side-band backgrounds 8–80 px out bias
   targets fainter than ~3 µJy by that much, and in either direction depending on crowding.

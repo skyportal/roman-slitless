@@ -1,9 +1,12 @@
+import dataclasses
+
 import numpy as np
 import pytest
 
 import roman_slitless.extract as ex
 import roman_slitless.pipeline as pl
 from roman_slitless.calib import ELEMENTS
+from roman_slitless.cutout import DO_NOT_USE, HOT, NO_GAIN_VALUE, OTHER_BAD_PIXEL, UNRELIABLE_SLOPE
 from roman_slitless.extract import cross_profile, extract_rows, predict_trace, refine_trace
 from roman_slitless.geometry import Geometry, doubling, edge_crossings, fit_geometry, star_traces
 
@@ -157,3 +160,33 @@ def test_negative_clip_leaves_clean_rows_alone(frame):
     b = extract_rows(cut, pos, prof, neg_clip=None)
     assert (a.nclip == 0).all()
     assert np.allclose(a.counts, b.counts, equal_nan=True)
+
+
+def test_good_masks_bad_flags_and_keeps_valid_ones(frame):
+    cut = frame[0]
+    saturated, jump, warm = 2, 4, 1 << 12
+    bits = [0, DO_NOT_USE, HOT, NO_GAIN_VALUE, UNRELIABLE_SLOPE, OTHER_BAD_PIXEL, saturated, jump, warm]
+    dq = cut.dq.copy()
+    dq[0, :len(bits)] = bits
+    good = dataclasses.replace(cut, dq=dq).good()[0, :len(bits)]
+    assert good.tolist() == [True, False, False, False, False, False, True, True, True]
+
+
+def test_flagged_bad_pixels_are_masked_before_the_fit(frame):
+    """A -1 DN/s pixel flagged HOT but not DO_NOT_USE: in the wing it is left out and the row's flux is
+    unchanged, with nothing clipped; on the trace core the row is dropped."""
+    cut, _, t, geom = frame
+    prof = cross_profile(cut, t)
+    pos = refine_trace(cut, predict_trace(cut, geom), prof)
+    r = int(round(cut.ypix))
+    clean = extract_rows(cut, pos, prof, rows=np.array([r]))
+    for du, dropped in ((6, False), (0, True)):
+        sci, dq = cut.sci.copy(), cut.dq.copy()
+        c = int(round(pos.x(r))) + du
+        sci[r, c], dq[r, c] = -1.0, HOT
+        got = extract_rows(dataclasses.replace(cut, sci=sci, dq=dq), pos, prof, rows=np.array([r]))
+        if dropped:
+            assert np.isnan(got.counts[0])
+        else:
+            assert got.nclip[0] == 0
+            assert got.counts[0] == pytest.approx(clean.counts[0], abs=0.3 * clean.counts_err[0])

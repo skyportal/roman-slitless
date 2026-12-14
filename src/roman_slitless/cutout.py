@@ -10,8 +10,11 @@ import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
 
-# DO_NOT_USE only: a SATURATED rate comes from the reads before saturation and is still valid.
-BAD_DQ = 1
+# Roman DQ bits. Many bad L2 pixels carry HOT, NO_GAIN_VALUE, UNRELIABLE_SLOPE or OTHER_BAD_PIXEL
+# without DO_NOT_USE (13-39% of them are > 8 sigma off). SATURATED and JUMP_DET rates come from
+# the reads before saturation or around the jump, and stay in.
+DO_NOT_USE, HOT, NO_GAIN_VALUE, UNRELIABLE_SLOPE, OTHER_BAD_PIXEL = 1, 1 << 11, 1 << 19, 1 << 24, 1 << 30
+BAD_DQ = DO_NOT_USE | HOT | NO_GAIN_VALUE | UNRELIABLE_SLOPE | OTHER_BAD_PIXEL
 
 
 @dataclass
