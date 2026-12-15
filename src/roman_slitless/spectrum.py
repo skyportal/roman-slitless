@@ -18,6 +18,7 @@ class FrameSpectrum:
 
     rows: pd.DataFrame
     meta: dict = field(default_factory=dict)
+    calibration: dict | None = field(default=None, repr=False, compare=False)  # solution, tie
 
     def binned(self, n_rows: int | None = None, edges_nm=None) -> pd.DataFrame:
         if edges_nm is not None:
