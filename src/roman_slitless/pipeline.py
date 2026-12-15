@@ -166,9 +166,11 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
         from .mast import find_exposures
 
         exps = find_exposures(ra, dec, elements=tuple(e.upper() for e in elements), calib_level=2)
-        if obs_ids:
-            exps = exps[exps.obs_id.isin(obs_ids)]
         names = list(exps.obs_id)
+        if obs_ids:
+            # obs_ids MAST's search does not list yet (files already on the public S3 bucket) are read
+            # all the same: retrieve_product serves them, and l2_cutout drops any that miss the target
+            names = [o for o in names if o in set(obs_ids)] + [o for o in obs_ids if o not in set(names)]
 
         def get(obs):
             el = obs.rsplit("_", 1)[-1].upper()
