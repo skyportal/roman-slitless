@@ -20,6 +20,7 @@ from .extract import (
     solve_rows,
     tie_2mass,
 )
+from .gdps import GDPS_OPTMODEL, trace_prior
 from .geometry import DOUBLED, doubling, edge_crossings, fit_geometry, star_traces
 from .spectrum import FrameSpectrum, combine, default_bins
 
@@ -43,10 +44,32 @@ def star_pixels(cut: Cutout, cat: pd.DataFrame):
     return x, y, inside
 
 
+# Isolated stars a GDPS-seeded search must find before its prediction is trusted.
+MIN_PRIOR_STARS = 3
+
+
+def _star_traces(cut: Cutout, xs, ys, mags, use_gdps: bool):
+    """(traces, prior, trace_model): GDPS-seeded star traces when asked for and usable, else the wide search."""
+    el = ELEMENTS[cut.element]
+    if use_gdps and el.name in GDPS_OPTMODEL:
+        try:
+            prior = trace_prior(cut)
+        except ValueError as ex:
+            log.warning("%s: no GDPS prior (%s); searching about the WCS positions", cut.meta.get("OBS_ID"), ex)
+        else:
+            t = star_traces(cut, xs, ys, el.name, mags, prior=prior)
+            n = int(((t.isolation < el.isolation[1]) & ~t.crowded).sum()) if len(t) else 0
+            if n >= MIN_PRIOR_STARS:
+                return t, prior, "gdps"
+            log.warning("%s: the GDPS-seeded search found %d isolated stars; searching about the WCS positions",
+                        cut.meta.get("OBS_ID"), n)
+    return star_traces(cut, xs, ys, el.name, mags), None, "stars"
+
+
 def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = None, host=None,
                  model: str | None = None, window: tuple[int, int] | None = None,
                  trace_shift: float | None = None, min_trace_snr: float = 30.0,
-                 reject_doubled: bool = True) -> FrameSpectrum:
+                 reject_doubled: bool = True, gdps: bool = False) -> FrameSpectrum:
     """Extract the target in one cutout.
 
     stars: Gaia-like catalogue (ra, dec, mag) for the trace geometry and profiles. tmass: 2MASS
@@ -57,19 +80,23 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
     reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
+    gdps: place grism traces from the exposure pointing with the GDPS optical model and search
+    narrow windows about it (`gdps.trace_prior`); the prism, and frames where that finds fewer than
+    `MIN_PRIOR_STARS` isolated stars, keep the wide search about the WCS positions.
     """
     el = ELEMENTS[cut.element]
     det = cut.detector
     sx, sy, inside = star_pixels(cut, stars)
     mags = stars.mag.values if "mag" in stars else None
-    traces = star_traces(cut, sx[inside], sy[inside], el.name, None if mags is None else mags[inside])
+    traces, prior, trace_model = _star_traces(cut, sx[inside], sy[inside], None if mags is None else mags[inside],
+                                              gdps)
     dbl = doubling(cut, traces, el.name)
     if reject_doubled and dbl["second"] > DOUBLED:
         raise ValueError(
             f"doubled traces: a second image {dbl['offset']:+d} px across the dispersion at about "
             f"{dbl['second']:.0%} of the first (median of {dbl['n']} stars), from a pointing jump during the exposure"
         )
-    geom = fit_geometry(traces, el.name, det)
+    geom = fit_geometry(traces, el.name, det, prior=prior)
     profile = cross_profile(cut, traces)
     pos = predict_trace(cut, geom)
     if trace_shift is None:
@@ -100,7 +127,8 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     meta = dict(
         obs_id=cut.meta.get("OBS_ID"), element=el.name, detector=det, mjd_mid=cut.meta.get("MJD_MID"),
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
-        x_direct=float(xabs), y_direct=float(yabs), trace_dx=pos.dx, trace_tilt=pos.tilt, trace_shift=pos.shift,
+        trace_model=trace_model, x_direct=float(xabs), y_direct=float(yabs),
+        trace_dx=pos.dx, trace_tilt=pos.tilt, trace_shift=pos.shift,
         trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src,
         y_blue=sol.y_blue, y_red=sol.y_red, stretch=sol.stretch,
         y_blue_geometry=fallback.y_blue, y_red_geometry=fallback.y_red,
@@ -123,7 +151,7 @@ class TargetResult:
 def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=None, host: str | None = "legacy",
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
-                  trace_shift: float | None = None, reject_doubled: bool = True) -> TargetResult:
+                  trace_shift: float | None = None, reject_doubled: bool = True, gdps: bool = False) -> TargetResult:
     """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts."""
     from . import catalogs
 
@@ -169,7 +197,7 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                 hp = None
         try:
             res.frames.append(reduce_frame(cut, stars, tmass, host=hp, trace_shift=trace_shift,
-                                           reject_doubled=reject_doubled))
+                                           reject_doubled=reject_doubled, gdps=gdps))
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
     for el in {f.meta["element"] for f in res.frames}:

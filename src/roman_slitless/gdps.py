@@ -1,0 +1,249 @@
+"""Grism traces predicted from the exposure pointing with the SSC GDPS optical model.
+
+The L2 grism WCS can be hundreds of pixels off, while the GDPS model placed from the pointing
+keywords lands within a few pixels (program 1014 stars: first-order red end to 2 px in y and
+0.6 px in x). `trace_prior` turns that prediction into the quantities the star planes fit (x
+offset, tilt and edge rows relative to each source's WCS position), so they seed a narrow search.
+
+The pointing and model evaluation follow github.com/RomanSpaceTelescope/GDPS_optical_model
+(V. Mehta, SSC/IPAC; N. Padmanabhan, Yale; MIT licence, see data/GDPS_LICENSE.md), whose
+configuration file ships in data/. GDPS detector pixels are 1-based (crpix 2044.5); L2 pixels
+here are 0-based. GDPS has no prism model yet.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from numpy.polynomial.polynomial import polyval2d
+
+from .calib import ELEMENTS, load_absflux
+
+DATA = Path(__file__).parent / "data"
+GDPS_OPTMODEL = {"GRISM": "roman_wfi_grism_optmodel_20261214.yaml"}
+
+# SIAF WFI_CEN, in-flight 2026-10-13: V2Ref, V3Ref ["], V3IdlYAngle [deg].
+WFI_CEN = dict(v2_ref=1686.548, v3_ref=-1014.664, v3_idl_y_angle=-60.14113)
+
+
+def _unit(lon_deg, lat_deg):
+    lon, lat = np.deg2rad(lon_deg), np.deg2rad(lat_deg)
+    return np.array([np.cos(lon) * np.cos(lat), np.sin(lon) * np.cos(lat), np.sin(lat)])
+
+
+def _lonlat(u):
+    u = np.asarray(u, float) / np.linalg.norm(u)
+    return np.degrees(np.arctan2(u[1], u[0])) % 360.0, np.degrees(np.arcsin(u[2]))
+
+
+def _north_east(u):
+    ra, dec = np.deg2rad(_lonlat(u))
+    return (np.array([-np.sin(dec) * np.cos(ra), -np.sin(dec) * np.sin(ra), np.cos(dec)]),
+            np.array([-np.sin(ra), np.cos(ra), 0.0]))
+
+
+def wfi_cen_pointing(ra_v1: float, dec_v1: float, pa_v3: float, k: float) -> tuple[float, float, float]:
+    """Sky position of WFI_CEN and the PA of its +Y_idl axis (deg), from the V1 keywords and VA scale k."""
+    v1 = _unit(ra_v1, dec_v1)
+    n, e = _north_east(v1)
+    pa = np.deg2rad(pa_v3)
+    v3 = np.cos(pa) * n + np.sin(pa) * e
+    att = np.column_stack([v1, np.cross(v3, v1), v3])
+    a, b = WFI_CEN["v2_ref"] / 3600.0, WFI_CEN["v3_ref"] / 3600.0
+    body = _unit(a, b)
+    body = np.array([1.0, k * body[1] / body[0], k * body[2] / body[0]])
+    p0 = att @ (body / np.linalg.norm(body))
+    a, b, th = np.deg2rad(a), np.deg2rad(b), np.deg2rad(WFI_CEN["v3_idl_y_angle"])
+    du2 = np.array([-np.sin(a) * np.cos(b), np.cos(a) * np.cos(b), 0.0])
+    du3 = np.array([-np.cos(a) * np.sin(b), -np.sin(a) * np.sin(b), np.cos(b)])
+    t = att @ (np.sin(th) * du2 + np.cos(th) * du3)
+    t = t - (t @ p0) * p0
+    n, e = _north_east(p0)
+    ra, dec = _lonlat(p0)
+    return float(ra), float(dec), float(np.degrees(np.arctan2(t @ e, t @ n)) % 360.0)
+
+
+def sky_to_field(ra, dec, ra0: float, dec0: float, pa0: float, k: float):
+    """Field-frame (FPA) position in deg: gnomonic about WFI_CEN, +y along +Y_idl, times 1/k."""
+    u = _unit(np.asarray(ra, float), np.asarray(dec, float)).reshape(3, -1)
+    p0 = _unit(ra0, dec0)
+    n, e = _north_east(p0)
+    pa = np.deg2rad(pa0)
+    ty = np.cos(pa) * n + np.sin(pa) * e
+    ty = ty - (ty @ p0) * p0
+    ty /= np.linalg.norm(ty)
+    tx = np.cross(ty, p0)
+    w = p0 @ u
+    return np.degrees((tx @ u) / w) / k, np.degrees((ty @ u) / w) / k
+
+
+@dataclass(frozen=True)
+class Pointing:
+    """WFI_CEN sky position and +Y_idl PA (deg), and the velocity-aberration scale for field angles."""
+
+    ra: float
+    dec: float
+    pa: float
+    k: float
+
+    @classmethod
+    def from_meta(cls, meta: dict) -> Pointing:
+        """From the L2 pointing keywords `l2._meta` puts in a cutout's meta.
+
+        Exposures whose target aperture is not WFI_CEN (BORESIGHT, calibration programs) are placed
+        from the V1 keywords. Cal 1.0.x V1 keywords already carry a rigid de-aberration, so k is 1.
+        """
+        missing = [key for key in ("RA_V1", "DEC_V1", "PA_V3") if meta.get(key) is None]
+        if missing:
+            raise ValueError(f"no pointing keywords ({', '.join(missing)}) to place the GDPS model")
+        k = float(meta.get("VA_SCALE") or 1.0)
+        if _version(meta.get("CAL_VER")) < (1, 2):
+            k = 1.0
+        if str(meta.get("APERTURE", "")).upper() == "WFI_CEN" and meta.get("APER_RA") is not None:
+            return cls(float(meta["APER_RA"]), float(meta["APER_DEC"]), float(meta["PA_APER"]) % 360.0, k)
+        return cls(*wfi_cen_pointing(float(meta["RA_V1"]), float(meta["DEC_V1"]), float(meta["PA_V3"]), k), k)
+
+
+def _version(v) -> tuple[int, ...]:
+    try:
+        return tuple(int(p) for p in str(v).split(".")[:2])
+    except ValueError:
+        return (0,)
+
+
+class OpticalModel:
+    """GDPS optical model: FPA (deg from WFI_CEN) -> MPA (mm) -> detector pixels (1-based, with chip distortion)."""
+
+    def __init__(self, path: str | Path):
+        import yaml
+
+        with open(path) as fh:
+            m = yaml.safe_load(fh)["roman"]
+        dm, om = m["detector_model"], m["optical_model"]
+        self.crpix = (float(dm["crpix1"]), float(dm["crpix2"]))
+        self.naxis = (float(dm["naxis1"]), float(dm["naxis2"]))
+        self.plate_scale, self.pixel_scale = float(dm["plate_scale"]), float(dm["pixel_scale"])
+        self.centres = {int(s): tuple(map(float, c)) for s, c in dm["xy_centers"].items()}
+        self.distortion = {int(s): {k: np.array(v, float) for k, v in c.items()}
+                           for s, c in dm["chip_distortion"].items()}
+        self.wl_reference, self.wl_transform = float(om["wl_reference"]), str(om["wl_transform"]).lower()
+        self.orders = {
+            o: {k: np.array(v, float) for k, v in c.items()}
+            for o, c in om["orders"].items() if np.ndim(c.get("xmap_ij_coeff", [])) == 2
+        }
+
+    def _chip(self, x, y, sca: int, key: str):
+        c = self.distortion[sca]
+        u, v = (x - self.crpix[0]) / self.naxis[0], (y - self.crpix[1]) / self.naxis[1]
+        ok = (x > -1000) & (x < self.naxis[0] + 1000) & (y > -1000) & (y < self.naxis[1] + 1000)
+        xo = np.where(ok, polyval2d(u, v, c[f"xdist{key}_ij_coeff"]) * self.naxis[0] + self.crpix[0], np.nan)
+        yo = np.where(ok, polyval2d(u, v, c[f"ydist{key}_ij_coeff"]) * self.naxis[1] + self.crpix[1], np.nan)
+        return xo, yo
+
+    def fpa_to_sca(self, xf, yf, sca: int):
+        xc, yc = self.centres[sca]
+        dx = xf * 3600 / self.pixel_scale - xc * self.plate_scale
+        dy = yf * 3600 / self.pixel_scale - yc * self.plate_scale
+        return self._chip(self.crpix[0] - dx, self.crpix[1] + dy, sca, "")
+
+    def sca_to_fpa(self, xs, ys, sca: int):
+        xs, ys = self._chip(xs, ys, sca, "_inv")
+        xc, yc = self.centres[sca]
+        return ((xc * self.plate_scale - (xs - self.crpix[0])) * self.pixel_scale / 3600,
+                (yc * self.plate_scale + (ys - self.crpix[1])) * self.pixel_scale / 3600)
+
+    def mpa_to_sca(self, xm, ym, sca: int):
+        xc, yc = self.centres[sca]
+        return self._chip(self.crpix[0] - (xm - xc) * self.plate_scale, self.crpix[1] + (ym - yc) * self.plate_scale,
+                          sca, "")
+
+    def trace(self, xf, yf, sca: int, wl_um, order: str = "1"):
+        """Detector (x, y), 1-based, of sources at FPA (xf, yf) at wavelengths wl_um: arrays (n_source, n_wl)."""
+        xf, yf = np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float))
+        # The source goes to the detector and back, as in GDPS, so it is placed with the inverse distortion.
+        xf, yf = self.sca_to_fpa(*self.fpa_to_sca(xf, yf, sca), sca)
+        c = self.orders[order]
+        xm, ym = polyval2d(xf, yf, c["xmap_ij_coeff"]), polyval2d(xf, yf, c["ymap_ij_coeff"])
+        crv = polyval2d(xf, yf, np.moveaxis(c["crv_ijk_coeff"], 0, 2))
+        ids = polyval2d(xf, yf, np.moveaxis(c["ids_ijk_coeff"], 0, 2))
+        wl = np.atleast_1d(np.asarray(wl_um, float))
+        a = wl - self.wl_reference if self.wl_transform == "linear" else np.log10(wl / self.wl_reference)
+        dy = np.einsum("li,in->nl", a[:, None] ** np.arange(ids.shape[0]), ids)
+        dx = np.einsum("nli,in->nl", dy[:, :, None] ** np.arange(crv.shape[0]), crv)
+        return self.mpa_to_sca(xm[:, None] + dx, ym[:, None] + dy, sca)
+
+
+@lru_cache(maxsize=2)
+def optical_model(element: str = "GRISM") -> OpticalModel:
+    name = GDPS_OPTMODEL.get(element.upper())
+    if name is None:
+        raise ValueError(f"the GDPS optical model has no {element} configuration")
+    return OpticalModel(DATA / name)
+
+
+def _table_wavelength(element: str, detector: str, index) -> np.ndarray:
+    """Absflux-table wavelength (um) at fractional indices, extended linearly past the table ends."""
+    tab = load_absflux(element, detector)
+    i = np.asarray(index, float)
+    w = np.interp(i, np.arange(tab.n), tab.wavelength)
+    lo, hi = i < 0, i > tab.n - 1
+    w = np.where(lo, tab.wavelength[0] + i * (tab.wavelength[1] - tab.wavelength[0]), w)
+    w = np.where(hi, tab.wavelength[-1] + (i - tab.n + 1) * (tab.wavelength[-1] - tab.wavelength[-2]), w)
+    return w / 1000.0
+
+
+def predict_sky(ra, dec, pointing: Pointing, detector: str, element: str = "GRISM") -> dict:
+    """GDPS first-order trace of sources at (ra, dec), in 0-based detector pixels.
+
+    Returns arrays per source: `x_blue`, `y_blue`, `x_red`, `y_red` at the absflux half-plateau
+    indices `Element.i_blue` and `i_red`, and the line `x = x_mid + tilt * (y - y_mid)` fitted
+    through the trace between them.
+    """
+    el = ELEMENTS[element.upper()]
+    model = optical_model(el.name)
+    sca = int(detector.upper().removeprefix("WFI"))
+    xf, yf = sky_to_field(ra, dec, pointing.ra, pointing.dec, pointing.pa, pointing.k)
+    idx = np.linspace(el.i_blue, el.i_red, 9)
+    x, y = model.trace(xf, yf, sca, _table_wavelength(el.name, detector, idx))
+    x, y = x - 1.0, y - 1.0
+    xm, ym = x.mean(1), y.mean(1)
+    dy = y - ym[:, None]
+    tilt = (dy * (x - xm[:, None])).sum(1) / (dy ** 2).sum(1)
+    return dict(x_blue=x[:, 0], y_blue=y[:, 0], x_red=x[:, -1], y_red=y[:, -1], x_mid=xm, y_mid=ym, tilt=tilt)
+
+
+@dataclass
+class TracePrior:
+    """GDPS trace geometry as a function of WCS position in absolute detector pixels.
+
+    `at(xabs, yabs)` gives `dx`, `tilt`, `blue` and `red` in the star planes' convention: trace x
+    at the direct row minus the direct x, and edge rows minus the direct row, where the direct
+    position is the WCS one. A WCS offset then cancels in measured minus predicted.
+    """
+
+    cutout_wcs: object
+    x0: int
+    y0: int
+    pointing: Pointing
+    detector: str
+    element: str = "GRISM"
+
+    def at(self, xabs, yabs) -> dict:
+        xabs, yabs = np.atleast_1d(np.asarray(xabs, float)), np.atleast_1d(np.asarray(yabs, float))
+        ra, dec = self.cutout_wcs.all_pix2world(xabs - self.x0, yabs - self.y0, 0)
+        p = predict_sky(ra, dec, self.pointing, self.detector, self.element)
+        dx = p["x_mid"] + p["tilt"] * (yabs - p["y_mid"]) - xabs
+        return dict(dx=dx, tilt=p["tilt"], blue=p["y_blue"] - yabs, red=p["y_red"] - yabs)
+
+
+def trace_prior(cut) -> TracePrior:
+    """The GDPS prior for a grism cutout with a WCS and pointing keywords."""
+    if cut.element not in GDPS_OPTMODEL:
+        raise ValueError(f"the GDPS optical model has no {cut.element} configuration")
+    w = cut.wcs
+    if w is None:
+        raise ValueError("the GDPS prior needs the cutout's WCS to place the stars")
+    return TracePrior(w, cut.x0, cut.y0, Pointing.from_meta(cut.meta), cut.detector, cut.element)

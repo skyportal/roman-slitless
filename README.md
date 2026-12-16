@@ -21,6 +21,7 @@ targets on L1 exposures, which carry no WCS.
 ```bash
 uv run roman-slitless find 243.8978 57.7320
 uv run roman-slitless extract 243.8978 57.7320 --elements PRISM -o out/2026wpy --plot
+uv run roman-slitless extract 243.8978 57.7320 --elements GRISM --gdps -o out/2026wpy-grism
 uv run roman-slitless payload out/2026wpy/prism_combined.csv out/2026wpy/summary.json --obj-id 2026wpy --instrument-id 1201
 ```
 
@@ -49,6 +50,9 @@ For each exposure:
    are measured relative to the WCS positions, so a WCS offset common to the frame cancels. A
    frame whose stars show a second image across the dispersion (a pointing jump during the
    exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it anyway.
+   With `gdps=True` (`--gdps`), grism traces are first placed from the exposure pointing with the
+   SSC GDPS optical model (see below), and the stars are searched within ±20 px of that and over
+   its predicted edges ±60 rows. The planes then fit measured minus predicted.
 2. **Cross-dispersion profile.** The de-tilted profiles of the brightest isolated stars are
    stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
    defines stellar trace fluxes.
@@ -66,6 +70,32 @@ For each exposure:
    Frames with no usable 2MASS star take the typical offsets in `calib.DEFAULT_TIE`.
 6. **Host.** With `host="legacy"`, a Legacy Surveys DR9 z-band cutout is resampled onto the
    Roman grid and summed along detector y. The result is the host's cross-dispersion profile.
+
+## GDPS trace model
+
+The L2 grism WCS can put a star's trace 70–280 px from where it lands, depending on the detector,
+so the default search spans ±260 px in x and −640..+530 rows. The SSC GDPS optical model
+([RomanSpaceTelescope/GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model),
+MIT, configuration `roman_wfi_grism_optmodel_20261214.yaml` shipped in `roman_slitless/data`)
+predicts it from the pointing instead. `gdps.py` evaluates the model the same way the upstream
+package does (to < 0.001 px), with WFI_CEN computed from the V1 keywords unless the target
+aperture is WFI_CEN. Cal 1.0.x files take velocity-aberration scale 1.
+
+Measured minus GDPS on isolated stars:
+
+| Exposure | Trace x | Blue edge | Red edge |
+|---|---|---|---|
+| 1014 `r0101401001001011001_0001` (cal 1.2.0), 18 detectors, 5–17 stars each | +0.9 to +2.1 px per detector median; +4.5 for stars at x 520–820 on WFI11 | −0.5 to −4.4 rows | −0.1 to −13 rows (worst on WFI07, WFI16–18) |
+| 2026wpy grism 149 s, WFI04 (cal 1.0.2, BORESIGHT) | +9.5 px | −14 rows | −16 rows |
+| 2026zjg grism 149 s, WFI17 (cal 1.0.2, BORESIGHT), plane offsets | −4.0 px | −11 rows | −24 rows |
+| 2026aaqg grism 6 × 98 s, WFI11/12 (cal 1.2.0, WFI_CEN), plane offsets | +0.6 to +1.8 px | −1.2 to +2.5 rows | −14 to +10 rows |
+
+Against the default search, the GDPS route gives J 21.19, H 21.74 for 2026wpy (default J 21.20, H 21.72),
+J 19.36, H 19.29 for 2026zjg without a host model (19.35, 19.29), and 2026aaqg H within 0.05 mag
+frame by frame. The doubled frames among these are still refused.
+`trace_model` in each frame's summary says which route placed it. If the GDPS-seeded search finds fewer
+than three isolated stars, the frame falls back to the default search. GDPS has no prism model
+yet, so prism frames always use the default.
 
 ## Checks against hand reductions
 

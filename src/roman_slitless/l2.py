@@ -36,9 +36,15 @@ def _tree_with_wcs_blocks(f, tree: bytes, index: list[int]) -> bytes:
     return tree + f.pread(len(tree), stop - len(tree))
 
 
+def _float(node, key):
+    v = node.get(key) if node is not None else None
+    return float(v) if v is not None else None
+
+
 def _meta(node) -> dict:
     meta = node["meta"]
     ex, ph, inst = meta["exposure"], meta["photometry"], meta["instrument"]
+    pt, va = meta.get("pointing"), meta.get("velocity_aberration")
     t0, t1 = ex["start_time"].mjd, ex["end_time"].mjd
     return dict(
         FILTER=str(inst["optical_element"]).upper(), DETECTOR=str(inst["detector"]).upper(),
@@ -46,6 +52,11 @@ def _meta(node) -> dict:
         MA_TABLE=str(ex["ma_table_name"]), NRESULT=int(ex["nresultants"]), FRAMTIME=float(ex["frame_time"]),
         BUNIT="DN/s", PHOTMJSR=float(ph["conversion_megajanskys"] or -1), PIXAR_SR=float(ph["pixel_area"] or -1),
         LEVEL=2,
+        # Pointing for the GDPS trace model (gdps.Pointing.from_meta).
+        RA_V1=_float(pt, "ra_v1"), DEC_V1=_float(pt, "dec_v1"), PA_V3=_float(pt, "pa_v3"),
+        APERTURE=str(pt.get("target_aperture")) if pt is not None else None,
+        APER_RA=_float(pt, "target_ra"), APER_DEC=_float(pt, "target_dec"), PA_APER=_float(pt, "pa_aperture"),
+        VA_SCALE=_float(va, "scale_factor"), CAL_VER=str(meta.get("calibration_software_version") or ""),
     )
 
 

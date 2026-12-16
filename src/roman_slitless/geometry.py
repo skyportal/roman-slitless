@@ -19,14 +19,21 @@ from .cutout import Cutout
 BAND = 25  # rows per centroid band when tracing a star
 
 
-def _column_profile(d: np.ndarray, x: float, y: float, el: Element):
-    """Trace-window signal versus x offset for one star, in units of its own scatter (NaN off the cutout)."""
-    lo, hi = el.dx_search
-    ny, nx = d.shape
-    r0, r1 = max(int(y) + el.rows[0], 0), min(int(y) + el.rows[1], ny)
-    if r1 - r0 < 0.5 * (el.rows[1] - el.rows[0]):
+def _column_profile(d: np.ndarray, x: float, y: float, el: Element, centre: float = 0.0, window=None,
+                    search=None):
+    """Trace-window signal versus x offset from x + centre for one star, in units of its own scatter.
+
+    `window` (rows about y) and `search` (x offsets) default to the element's; NaN off the cutout.
+    """
+    lo, hi = search or el.dx_search
+    w0, w1 = window if window is not None else el.rows
+    if not np.isfinite(w0 + w1 + centre):
         return None
-    cols = np.arange(int(round(x)) + lo, int(round(x)) + hi + 1)
+    ny, nx = d.shape
+    r0, r1 = max(int(y) + int(w0), 0), min(int(y) + int(w1), ny)
+    if r1 - r0 < 0.5 * (w1 - w0):
+        return None
+    cols = np.arange(int(round(x + centre)) + lo, int(round(x + centre)) + hi + 1)
     inside = (cols >= 0) & (cols < nx)
     if inside.sum() < 0.5 * len(cols):
         return None
@@ -43,12 +50,18 @@ def _column_profile(d: np.ndarray, x: float, y: float, el: Element):
 SLOPES = np.arange(-0.03, 0.0301, 0.001)
 
 
-def seed_dx(d: np.ndarray, xs, ys, el: Element, x0: int = 0, slopes=SLOPES):
-    """Trace x offset as a + b * (x_abs - 2044.5): the line (a, b) along which stars' column profiles stack best."""
-    lo, hi = el.dx_search
+def seed_dx(d: np.ndarray, xs, ys, el: Element, x0: int = 0, slopes=SLOPES, centre=None, windows=None,
+            search=None):
+    """Trace x offset as a + b * (x_abs - 2044.5): the line (a, b) along which stars' column profiles stack best.
+
+    With per-star `centre` (predicted offsets) and row `windows`, (a, b) is the correction to the
+    prediction, searched over `search`.
+    """
+    lo, hi = search or el.dx_search
     profs, xa = [], []
-    for x, y in zip(xs, ys):
-        p = _column_profile(d, x, y, el)
+    for k, (x, y) in enumerate(zip(xs, ys)):
+        p = _column_profile(d, x, y, el, 0.0 if centre is None else centre[k],
+                            None if windows is None else windows[k], search)
         if p is not None:
             profs.append(np.clip(np.nan_to_num(p), 0, 20))
             xa.append(x + x0 - 2044.5)
@@ -207,13 +220,23 @@ def doubling(cut: Cutout, traces: pd.DataFrame, element: str | None = None) -> d
                 offset=int(u[side][np.nanargmax(stack[side])]), width=float(np.nanmedian(width)))
 
 
-def star_traces(cut: Cutout, xs, ys, element: str | None = None, mags=None, isolation_mag: float = 2.5) -> pd.DataFrame:
+# With a GDPS prior: x offsets searched about the prediction, and rows read past the predicted edges.
+PRIOR_DX_SEARCH = (-20, 20)
+PRIOR_ROW_PAD = 60
+
+
+def star_traces(cut: Cutout, xs, ys, element: str | None = None, mags=None, isolation_mag: float = 2.5,
+                prior=None) -> pd.DataFrame:
     """Trace offset, tilt and edges of every star whose trace window lies in the cutout.
 
     xs, ys: direct positions in cutout pixels. mags, if given, also flag stars with a brighter
     (or less than `isolation_mag` fainter) neighbour whose trace could overlap. The x offset
     drifts by tens of pixels across a detector, so a first pass seeded by `seed_dx` feeds a
     plane that places the search window for the second.
+
+    prior: a `gdps.TracePrior`. Each star is then searched within `PRIOR_DX_SEARCH` of its
+    predicted offset and over its predicted edges +- `PRIOR_ROW_PAD` rows, and the predictions
+    are kept as `prior_*` columns for `fit_geometry`.
     """
     el = ELEMENTS[(element or cut.element).upper()]
     d = np.where(cut.good(), cut.sci, np.nan)
@@ -222,28 +245,44 @@ def star_traces(cut: Cutout, xs, ys, element: str | None = None, mags=None, isol
     mags = np.full(len(xs), np.nan) if mags is None else np.asarray(mags, float)
     inside = np.where((xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny))[0]
     bright = inside[np.argsort(np.nan_to_num(mags[inside], nan=99))[:80]]
-    seed = seed_dx(d, xs[bright], ys[bright], el, cut.x0)
-    if seed is None:
-        return pd.DataFrame()
-    t = _measure(d, xs, ys, mags, seed[0] + seed[1] * (xs + cut.x0 - 2044.5), el, isolation_mag)
+    if prior is not None:
+        p = prior.at(xs + cut.x0, ys + cut.y0)
+        lo, hi = np.minimum(p["blue"], p["red"]), np.maximum(p["blue"], p["red"])
+        windows = np.c_[lo - PRIOR_ROW_PAD, hi + PRIOR_ROW_PAD]
+        seed = seed_dx(d, xs[bright], ys[bright], el, cut.x0, slopes=(0.0,), centre=p["dx"][bright],
+                       windows=windows[bright], search=PRIOR_DX_SEARCH) or (0.0, 0.0)
+        base = p["dx"]
+    else:
+        windows, base = None, np.zeros(len(xs))
+        seed = seed_dx(d, xs[bright], ys[bright], el, cut.x0)
+        if seed is None:
+            return pd.DataFrame()
+    t = _measure(d, xs, ys, mags, base + seed[0] + seed[1] * (xs + cut.x0 - 2044.5), el, isolation_mag, windows)
     good = t[(t.isolation < 0.1) & ~t.crowded] if len(t) else t
     if len(good) >= 4:
-        c, _, _ = _plane(good.x.values + cut.x0, good.y.values + cut.y0, good.dx.values, min_n=4)
-        pred = c[0] + c[1] * (xs + cut.x0 - 2044.5) + c[2] * (ys + cut.y0 - 2044.5)
-        t = _measure(d, xs, ys, mags, pred, el, isolation_mag)
+        k = good["index"].values
+        c, _, _ = _plane(good.x.values + cut.x0, good.y.values + cut.y0, good.dx.values - base[k], min_n=4)
+        pred = base + c[0] + c[1] * (xs + cut.x0 - 2044.5) + c[2] * (ys + cut.y0 - 2044.5)
+        t = _measure(d, xs, ys, mags, pred, el, isolation_mag, windows)
     if len(t):
         t["xabs"], t["yabs"] = t.x + cut.x0, t.y + cut.y0
+        if prior is not None:
+            for key in ("dx", "tilt", "blue", "red"):
+                t[f"prior_{key}"] = p[key][t["index"].values]
     return t
 
 
-def _measure(d, xs, ys, mags, dx_pred, el: Element, isolation_mag: float) -> pd.DataFrame:
+def _measure(d, xs, ys, mags, dx_pred, el: Element, isolation_mag: float, windows=None) -> pd.DataFrame:
     ny, nx = d.shape
     rows_len = el.rows[1] - el.rows[0]
     res = []
     for k, (x, y, m, dxp) in enumerate(zip(xs, ys, mags, dx_pred)):
-        r0, r1 = max(int(y) + el.rows[0], 0), min(int(y) + el.rows[1], ny)
+        w0, w1 = windows[k] if windows is not None else el.rows
+        if not np.isfinite(w0 + w1 + dxp):
+            continue
+        r0, r1 = max(int(y) + int(w0), 0), min(int(y) + int(w1), ny)
         # Clipped windows still give the offset and tilt; edge_crossings rejects a truncated edge.
-        if r1 - r0 < 0.6 * rows_len or not (20 <= x + dxp < nx - 20):
+        if r1 - r0 < 0.6 * (w1 - w0) or not (20 <= x + dxp < nx - 20):
             continue
         crowded = False
         if np.isfinite(m):
@@ -286,24 +325,37 @@ def _plane(x, y, v, clip: float = 3.0, min_n: int = 6):
 
 @dataclass
 class Geometry:
-    """Planes in absolute detector (x, y) for the trace x offset, tilt and edge rows relative to the direct row."""
+    """Planes in absolute detector (x, y) for the trace x offset, tilt and edge rows relative to the direct row.
+
+    With a `prior` (`gdps.TracePrior`) the planes hold measured minus predicted, and `at` adds the
+    prediction back.
+    """
 
     element: str
     detector: str
     coef: dict = field(default_factory=dict)
     rms: dict = field(default_factory=dict)
     n: dict = field(default_factory=dict)
+    prior: object | None = None
 
     def at(self, xabs: float, yabs: float) -> dict:
-        return {k: float(c[0] + c[1] * (xabs - 2044.5) + c[2] * (yabs - 2044.5)) for k, c in self.coef.items()}
+        g = {k: float(c[0] + c[1] * (xabs - 2044.5) + c[2] * (yabs - 2044.5)) for k, c in self.coef.items()}
+        if self.prior is not None:
+            p = self.prior.at(xabs, yabs)
+            g = {k: v + float(p[k][0]) for k, v in g.items()}
+        return g
 
     def summary(self) -> dict:
-        return {k: dict(n=self.n[k], rms=round(self.rms[k], 4) if np.isfinite(self.rms[k]) else None)
-                for k in self.coef}
+        out = {k: dict(n=self.n[k], rms=round(self.rms[k], 4) if np.isfinite(self.rms[k]) else None)
+               for k in self.coef}
+        if self.prior is not None:
+            for k, c in self.coef.items():
+                out[k]["offset"] = round(float(c[0]), 4)
+        return out
 
 
-def fit_geometry(traces: pd.DataFrame, element: str, detector: str) -> Geometry:
-    """Fit the trace planes to isolated stars with plausible lengths."""
+def fit_geometry(traces: pd.DataFrame, element: str, detector: str, prior=None) -> Geometry:
+    """Fit the trace planes to isolated stars with plausible lengths (relative to the prior, if given)."""
     el = ELEMENTS[element.upper()]
     if traces.empty:
         raise ValueError("no star traces to fit the geometry")
@@ -313,7 +365,10 @@ def fit_geometry(traces: pd.DataFrame, element: str, detector: str) -> Geometry:
         raise ValueError(f"none of the {len(traces)} star traces is isolated (a doubled or crowded frame?)")
     # One measured edge is still useful (grism blue edges are often lost in the noise).
     good_len = t.length.between(*el.length) | t.length.isna()
-    g = Geometry(element.upper(), detector.upper())
+    g = Geometry(element.upper(), detector.upper(), prior=prior)
     for key, sel in (("dx", t), ("tilt", t), ("blue", t[good_len]), ("red", t[good_len])):
-        g.coef[key], g.rms[key], g.n[key] = _plane(sel.xabs.values, sel.yabs.values, sel[key].values)
+        v = sel[key].values - (sel[f"prior_{key}"].values if prior is not None else 0.0)
+        g.coef[key], g.rms[key], g.n[key] = _plane(sel.xabs.values, sel.yabs.values, v)
+        if prior is not None and g.n[key] == 0:
+            g.coef[key] = np.zeros(3)
     return g
