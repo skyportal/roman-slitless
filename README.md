@@ -97,6 +97,45 @@ frame by frame. The doubled frames among these are still refused.
 than three isolated stars, the frame falls back to the default search. GDPS has no prism model
 yet, so prism frames always use the default.
 
+## Whole-field grism extraction
+
+`roman_slitless.field` extracts every catalogued source in a program's grism frames and searches
+the spectra for emission lines:
+
+```bash
+uv run roman-slitless field init 1042 fields/1042      # exposures.csv, catalog.csv, gaia.csv, desi.csv
+uv run roman-slitless field extract fields/1042         # frames/<obs_id>.npz, one per detector frame
+uv run roman-slitless field combine fields/1042         # spectra.npz
+uv run roman-slitless field lines fields/1042           # lines.csv, objects.csv
+uv run roman-slitless field lines fields/1042 --null    # the same on negated spectra
+uv run roman-slitless field dag fields/1042             # field.dag for the OSPool
+```
+
+- **Catalogue.** Legacy DR10 sources with z < 24.5, read in 0.25° cells that touch any frame. They carry DR10 photo-z, or DR9's where DR10 has none. Gaia DR3 stars fix each frame's x offset; DESI DR1 redshifts are for checks.
+- **Traces.** GDPS places every source's first- and zeroth-order traces from the pointing, with x corrected by a plane fitted to the Gaia stars. Rows keep GDPS's own wavelength scale, shifted 0.55 rows (`--row-shift`).
+- **Contamination.** Bright zeroth orders are masked. Every source's first order is modelled from its own extraction, capped at 4× what its z/W1 photometry predicts. Each source is then re-extracted with its neighbours subtracted, and pixels they dominate are masked. Bright-star halos and rows whose side bands disagree are dropped.
+- **Spectra.** f_λ on a 1 nm grid in 10⁻¹⁹ erg s⁻¹ cm⁻² Å⁻¹, from the GDPS in-flight sensitivity (`roman_wfi_grism_absflux_20261214.asdf`). Frames are inverse-variance combined, dropping single-frame outliers when there are three or more frames.
+- **Lines.** A matched filter whose width follows the source size, applied after a 61 nm running-median continuum. The strongest line is tried as Hα, [OIII], [OII], Paβ, [SIII] and HeI. `z_conf` is `multi` when a second line matches, `photz` when a single line agrees with the photo-z, and `none` otherwise.
+- **False positives.** `--null` runs the same search on the negated spectra, so any selection has a false-positive count.
+
+Checks on program 1042 (4 × 298 s, 72 frames, 0.41 deg²):
+- **Wavelengths.** DESI Hα+[NII] centroids come out at −0.2 nm with 1.2 nm scatter, and [OIII] at +0.2 nm. Correcting the rows with the stars' edge-row offsets makes them 3–5 nm worse.
+- **Flux scale.** Synthetic J and H of 2MASS stars are 0.12 and 0.10 mag faint, which is the box's loss; line fluxes include that correction (`lines.APCOR`).
+- **Purity.** At S/N ≥ 7, the negated spectra give 21% as many lines as the real ones.
+- **Recovery.** 91% of DESI Hα lines with forced S/N of 7–20 are found. Hα identifications are 85% right.
+- **Depth.** For a compact galaxy (r < 0.35″) with four exposures, the 1σ line flux is 1.5 × 10⁻¹⁷ erg s⁻¹ cm⁻².
+
+`field dag` writes `field.dag`, `extract.sub`, `reduce.sub` and `run.sh` into the field directory. Submit with `condor_submit_dag field.dag` from there.
+- **Extraction jobs.** One per exposure: 18 detector frames read from MAST one at a time, using about 33 s and 2.5 GB each at 1042's density. At most `--max-jobs` run at once.
+- **Reduce job.** It receives every frame (about 10 MB each), combines them and finds lines, so it suits fields of up to a few hundred exposures.
+- **Container.** Jobs run in `/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest`.
+
+Limits:
+- **Grism only.** GDPS has no prism model.
+- **Legacy footprint only.** Sources come from Legacy DR10. Fields outside it, and the Galactic plane, need Gaia or Roman imaging catalogues.
+- **Calibration checked on 1042 alone.** The wavelength shift and the flux scale were measured only there, at cal 1.2.
+- **High redshifts.** Single-line redshifts above z ≈ 1.3 have no photo-z support, because DR9 photo-z stops near 1.5.
+
 ## Checks against hand reductions
 
 The hand reductions were done for the same exposures, and their spectra were posted to SkyPortal.

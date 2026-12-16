@@ -7,12 +7,13 @@ offset, tilt and edge rows relative to each source's WCS position), so they seed
 
 The pointing and model evaluation follow github.com/RomanSpaceTelescope/GDPS_optical_model
 (V. Mehta, SSC/IPAC; N. Padmanabhan, Yale; MIT licence, see data/GDPS_LICENSE.md), whose
-configuration file ships in data/. GDPS detector pixels are 1-based (crpix 2044.5); L2 pixels
-here are 0-based. GDPS has no prism model yet.
+configuration file and in-flight grism sensitivity (GRW+70 5824) ship in data/. GDPS detector
+pixels are 1-based (crpix 2044.5); L2 pixels here are 0-based. GDPS has no prism model yet.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +25,7 @@ from .calib import ELEMENTS, load_absflux
 
 DATA = Path(__file__).parent / "data"
 GDPS_OPTMODEL = {"GRISM": "roman_wfi_grism_optmodel_20261214.yaml"}
+GDPS_ABSFLUX = {"GRISM": "roman_wfi_grism_absflux_20261214.asdf"}
 
 # SIAF WFI_CEN, in-flight 2026-10-13: V2Ref, V3Ref ["], V3IdlYAngle [deg].
 WFI_CEN = dict(v2_ref=1686.548, v3_ref=-1014.664, v3_idl_y_angle=-60.14113)
@@ -182,6 +184,21 @@ def optical_model(element: str = "GRISM") -> OpticalModel:
     if name is None:
         raise ValueError(f"the GDPS optical model has no {element} configuration")
     return OpticalModel(DATA / name)
+
+
+@lru_cache(maxsize=40)
+def absflux(detector: str, element: str = "GRISM"):
+    """GDPS in-flight sensitivity: wavelength (nm) and DN/s per W m^-2 nm^-1 per table step, for one detector."""
+    import asdf
+
+    name = GDPS_ABSFLUX.get(element.upper())
+    if name is None:
+        raise ValueError(f"GDPS has no {element} sensitivity")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the file's G2DP tags have no installed converter; the raw tree suffices
+        with asdf.open(DATA / name, lazy_load=False, memmap=False) as af:
+            t = af.tree["roman"]["products"][detector.upper()]
+            return np.asarray(t["wavelength"], float), np.asarray(t["sensitivity"], float)
 
 
 def _table_wavelength(element: str, detector: str, index) -> np.ndarray:

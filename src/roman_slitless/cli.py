@@ -71,6 +71,26 @@ def _payload(a):
     print(json.dumps(body, indent=1))
 
 
+def _field(a):
+    from .field import catalog, combine, dag, extract, lines
+
+    if a.step == "init":
+        n = catalog.build(a.program, Path(a.field), mag_max=a.mag_max, with_desi=not a.no_desi)
+        print(", ".join(f"{k} {v}" for k, v in n.items()))
+    elif a.step == "extract":
+        done = extract.run(Path(a.field), a.obs_id, Path(a.fits_dir) if a.fits_dir else None, overwrite=a.overwrite,
+                           reject_doubled=not a.keep_doubled, keep_going=a.keep_going)
+        print(f"{len(done)} frames extracted")
+    elif a.step == "combine":
+        print(f"{combine.run(Path(a.field), a.row_shift)} sources combined")
+    elif a.step == "lines":
+        n, m = lines.run(Path(a.field), null=a.null)
+        print(f"{n} sources, {m} line candidates" + (" (negated spectra)" if a.null else ""))
+    elif a.step == "dag":
+        d = dag.write_dag(Path(a.field), per_job=a.per_job, max_jobs=a.max_jobs, image=a.image)
+        print(f"{d}: submit from {d.parent} with condor_submit_dag {d.name}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="roman-slitless", description=__doc__)
     p.add_argument("-v", "--verbose", action="store_true")
@@ -118,6 +138,33 @@ def main(argv=None):
     s.add_argument("--group-ids", type=int, nargs="*", default=[])
     s.add_argument("--label")
     s.set_defaults(func=_payload)
+
+    s = sub.add_parser("field", help="extract every catalogued source in a program's grism frames")
+    fs = s.add_subparsers(dest="step", required=True)
+    f = fs.add_parser("init", help="exposures from MAST, Legacy DR10 + photo-z, Gaia and DESI catalogues")
+    f.add_argument("program", help="proposal id, e.g. 1042")
+    f.add_argument("field", help="field directory")
+    f.add_argument("--mag-max", type=float, default=24.5, help="faintest Legacy z (AB)")
+    f.add_argument("--no-desi", action="store_true")
+    f = fs.add_parser("extract", help="frames/<obs_id>.npz for each detector frame")
+    f.add_argument("field")
+    f.add_argument("--obs-id", nargs="+", help="only these frames")
+    f.add_argument("--fits-dir", help="read <obs_id>.fits from here when present instead of MAST")
+    f.add_argument("--overwrite", action="store_true")
+    f.add_argument("--keep-doubled", action="store_true", help="extract frames whose star traces look doubled")
+    f.add_argument("--keep-going", action="store_true", help="record a failed frame as refused and continue")
+    f = fs.add_parser("combine", help="spectra.npz: per-source f_lambda combined over frames")
+    f.add_argument("field")
+    f.add_argument("--row-shift", type=float, default=0.55, help="rows to shift GDPS y(lambda) by")
+    f = fs.add_parser("lines", help="lines.csv and objects.csv: line candidates and redshifts")
+    f.add_argument("field")
+    f.add_argument("--null", action="store_true", help="search the negated spectra (false-positive counts)")
+    f = fs.add_parser("dag", help="HTCondor DAG for the OSPool: one job per exposure, then a reduce job")
+    f.add_argument("field")
+    f.add_argument("--per-job", type=int, default=1, help="exposures per extraction job")
+    f.add_argument("--max-jobs", type=int, default=100, help="extraction jobs reading MAST at once")
+    f.add_argument("--image", default="/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest")
+    s.set_defaults(func=_field)
 
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
