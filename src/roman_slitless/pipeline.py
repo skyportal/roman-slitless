@@ -20,7 +20,7 @@ from .extract import (
     solve_rows,
     tie_2mass,
 )
-from .gdps import GDPS_OPTMODEL, trace_prior
+from .gdps import GDPS_OPTMODEL, trace_prior, wavelength_solution
 from .geometry import DOUBLED, doubling, edge_crossings, fit_geometry, star_traces
 from .spectrum import FrameSpectrum, combine, default_bins
 
@@ -69,7 +69,7 @@ def _star_traces(cut: Cutout, xs, ys, mags, use_gdps: bool):
 def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = None, host=None,
                  model: str | None = None, window: tuple[int, int] | None = None,
                  trace_shift: float | None = None, min_trace_snr: float = 30.0,
-                 reject_doubled: bool = True, gdps: bool = False) -> FrameSpectrum:
+                 reject_doubled: bool = True, gdps: bool = True) -> FrameSpectrum:
     """Extract the target in one cutout.
 
     stars: Gaia-like catalogue (ra, dec, mag) for the trace geometry and profiles. tmass: 2MASS
@@ -80,9 +80,10 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
     reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
-    gdps: place grism traces from the exposure pointing with the GDPS optical model and search
-    narrow windows about it (`gdps.trace_prior`); the prism, and frames where that finds fewer than
-    `MIN_PRIOR_STARS` isolated stars, keep the wide search about the WCS positions.
+    gdps: place grism traces from the exposure pointing with the GDPS optical model, search
+    narrow windows about it (`gdps.trace_prior`) and take wavelengths from its dispersion
+    (`gdps.wavelength_solution`); the prism, and frames where that finds fewer than
+    `MIN_PRIOR_STARS` isolated stars, keep the wide search and edge-based wavelengths.
     """
     el = ELEMENTS[cut.element]
     det = cut.detector
@@ -109,11 +110,15 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     fallback = geometry_solution(geom, xabs, yabs)
     on = rows.frac.between(0, 1)
     snr = np.nansum(rows.counts[on]) / np.sqrt(np.nansum(rows.counts_err[on] ** 2))
-    yb = yr = np.nan
-    if snr > min_trace_snr:
-        top, bot = edge_crossings(rows.counts.values, rows.row.values.astype(float), el)
-        yb, yr = (top, bot) if el.blue_up else (bot, top)
-    sol, src = solve_rows(el.name, det, yb, yr, fallback)
+    wl_dy = None
+    if prior is not None:
+        sol, src, wl_dy = wavelength_solution(geom, xabs, yabs)
+    else:
+        yb = yr = np.nan
+        if snr > min_trace_snr:
+            top, bot = edge_crossings(rows.counts.values, rows.row.values.astype(float), el)
+            yb, yr = (top, bot) if el.blue_up else (bot, top)
+        sol, src = solve_rows(el.name, det, yb, yr, fallback)
 
     table = load_absflux(el.name, det)
     wl, sens = sol.evaluate(rows.row.values, table)
@@ -129,7 +134,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
         trace_model=trace_model, x_direct=float(xabs), y_direct=float(yabs),
         trace_dx=pos.dx, trace_tilt=pos.tilt, trace_shift=pos.shift,
-        trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src,
+        trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src, wavelength_dy=wl_dy,
         y_blue=sol.y_blue, y_red=sol.y_red, stretch=sol.stretch,
         y_blue_geometry=fallback.y_blue, y_red_geometry=fallback.y_red,
         geometry=geom.summary(), nstars_profile=profile.nstars, doubling=dbl,
@@ -151,7 +156,7 @@ class TargetResult:
 def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=None, host: str | None = "legacy",
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
-                  trace_shift: float | None = None, reject_doubled: bool = True, gdps: bool = False) -> TargetResult:
+                  trace_shift: float | None = None, reject_doubled: bool = True, gdps: bool = True) -> TargetResult:
     """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts."""
     from . import catalogs
 

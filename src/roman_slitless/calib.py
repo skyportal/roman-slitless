@@ -30,7 +30,8 @@ class Element:
     """How an element's first-order trace sits on the detector.
 
     `i_blue`, `i_red`: absflux-table indices where a smooth-spectrum trace falls to half its
-    plateau, measured on field stars. `blue_up`: blue at larger detector y. `rows`: window
+    plateau, measured on field stars; `i_red` None puts the red edge at the table's own cutoff on
+    each detector (`edge_indices`). `blue_up`: blue at larger detector y. `rows`: window
     around the direct row holding the whole trace on any detector. `dx_search`: range of the
     trace's x offset from the direct position. `plateau`: rows inside an edge used as its
     plateau level. `box`: half-width of the box that defines a trace's flux. `isolation`: largest
@@ -41,7 +42,7 @@ class Element:
     name: str
     blue_up: bool
     i_blue: float
-    i_red: float
+    i_red: float | None
     length: tuple[float, float]
     rows: tuple[int, int]
     dx_search: tuple[int, int]
@@ -50,15 +51,11 @@ class Element:
     isolation: tuple[float, float]
     box: int = 6
 
-    @property
-    def n_index(self) -> float:
-        return self.i_red - self.i_blue
-
 
 ELEMENTS = {
     "PRISM": Element("PRISM", blue_up=True, i_blue=3.5, i_red=194.5, length=(165, 215), rows=(-125, 145),
                      dx_search=(-150, 150), plateau=(4, 14), smooth=3, isolation=(0.05, 0.1)),
-    "GRISM": Element("GRISM", blue_up=False, i_blue=-0.5, i_red=846.5, length=(780, 920), rows=(-640, 530),
+    "GRISM": Element("GRISM", blue_up=False, i_blue=-0.5, i_red=None, length=(780, 920), rows=(-640, 530),
                      dx_search=(-260, 260), plateau=(20, 60), smooth=5, isolation=(0.1, 0.2)),
 }
 
@@ -118,6 +115,30 @@ def load_absflux(element: str, detector: str, path: str | None = None) -> Absflu
             return Absflux(element, detector, np.asarray(p["wavelength"], float), np.asarray(p["sensitivity"], float))
 
 
+# f_lambda slope of a typical field star near a trace edge, for edges predicted from a table.
+STAR_SLOPE = -2.0
+
+
+def edge_indices(element: str, detector: str) -> tuple[float, float]:
+    """Absflux-table indices (blue, red) of a trace's half-plateau edges on one detector.
+
+    Where `Element.i_red` is None the red edge is measured on the table itself, as on a star's
+    trace (table pixels stand in for rows, 0.99-1.08 rows each). The grism cutoff runs from
+    index 835.6 (1906 nm, WFI17/18) to 846.5 (1918 nm, WFI01), and in-flight star edges follow it.
+    """
+    el = ELEMENTS[element.upper()]
+    if el.i_red is not None:
+        return el.i_blue, el.i_red
+    from .geometry import edge_crossings
+
+    tab = load_absflux(el.name, detector)
+    trace = tab.sensitivity * (tab.wavelength / 1400.0) ** STAR_SLOPE
+    top, _ = edge_crossings(trace, np.arange(tab.n, dtype=float), el)
+    if not np.isfinite(top):
+        raise ValueError(f"the {el.name} {detector} absflux table has no red cutoff")
+    return el.i_blue, float(top)
+
+
 @lru_cache(maxsize=4)
 def _optmodel(element: str):
     import yaml
@@ -143,10 +164,10 @@ def optmodel_stretch(element: str, detector: str, x: float, y: float) -> float:
         return 100 * sum(np.sum(ids[i] * pw) * a ** i for i in range(n))
 
     tab = load_absflux(element, detector)
-    el = ELEMENTS[element]
-    i0 = max(el.i_blue, 0)
-    (w0, w1), _ = tab.at([i0, el.i_red])
-    return float(abs(dy(w1 / 1000 - om["wl_reference"]) - dy(w0 / 1000 - om["wl_reference"])) / (el.i_red - i0))
+    i_blue, i_red = edge_indices(element, detector)
+    i0 = max(i_blue, 0)
+    (w0, w1), _ = tab.at([i0, i_red])
+    return float(abs(dy(w1 / 1000 - om["wl_reference"]) - dy(w0 / 1000 - om["wl_reference"])) / (i_red - i0))
 
 
 @dataclass
@@ -161,12 +182,12 @@ class RowSolution:
 
     @classmethod
     def from_edges(cls, element: str, detector: str, y_blue: float, y_red: float) -> RowSolution:
-        el = ELEMENTS[element]
-        return cls(element, detector, y_blue, el.i_blue, abs(y_red - y_blue) / el.n_index)
+        i_blue, i_red = edge_indices(element, detector)
+        return cls(element, detector, y_blue, i_blue, abs(y_red - y_blue) / (i_red - i_blue))
 
     @classmethod
     def from_red_edge(cls, element: str, detector: str, y_red: float, stretch: float) -> RowSolution:
-        return cls(element, detector, y_red, ELEMENTS[element].i_red, stretch)
+        return cls(element, detector, y_red, edge_indices(element, detector)[1], stretch)
 
     @property
     def sign(self) -> int:
@@ -180,14 +201,17 @@ class RowSolution:
 
     @property
     def y_blue(self) -> float:
-        return float(self.row_of_index(ELEMENTS[self.element].i_blue))
+        return float(self.row_of_index(edge_indices(self.element, self.detector)[0]))
 
     @property
     def y_red(self) -> float:
-        return float(self.row_of_index(ELEMENTS[self.element].i_red))
+        return float(self.row_of_index(edge_indices(self.element, self.detector)[1]))
 
     def shifted(self, drow: float) -> RowSolution:
         return RowSolution(self.element, self.detector, self.y_ref + drow, self.i_ref, self.stretch)
+
+    def rows_per_index(self, rows) -> np.ndarray:
+        return np.full(np.shape(rows), self.stretch, float)
 
     def evaluate(self, rows, table: Absflux | None = None, min_rel_sens: float = 0.02):
         """Wavelength (nm) and sensitivity per row (DN/s per W m^-2 nm^-1), NaN where the table is weak.
@@ -196,8 +220,8 @@ class RowSolution:
         """
         table = table or load_absflux(self.element, self.detector)
         wl, s = table.at(self.index(rows))
-        s = s / self.stretch
-        return wl, np.where(s > min_rel_sens * table.sensitivity.max() / self.stretch, s, np.nan)
+        s = np.where(s > min_rel_sens * table.sensitivity.max(), s, np.nan)
+        return wl, s / self.rows_per_index(rows)
 
 
 def synth_ab(wl_nm, flam, band: str) -> float:

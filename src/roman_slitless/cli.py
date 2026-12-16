@@ -124,8 +124,9 @@ def main(argv=None):
     s.add_argument("--no-host", action="store_true", help="fit a linear background only")
     s.add_argument("--trace-shift", type=float, help="trace x offset (px) from the star-plane prediction")
     s.add_argument("--keep-doubled", action="store_true", help="extract frames whose star traces look doubled")
-    s.add_argument("--gdps", action="store_true",
-                   help="place grism traces from the pointing with the SSC GDPS optical model")
+    s.add_argument("--gdps", action=argparse.BooleanOptionalAction, default=True,
+                   help="place grism traces and their wavelengths from the pointing with the SSC GDPS optical model "
+                        "(--no-gdps: wide search and edge-based wavelengths)")
     s.add_argument("--bin", type=float, default=25.0, help="combined bin width (nm)")
     s.add_argument("--plot", action="store_true")
     s.set_defaults(func=_extract)

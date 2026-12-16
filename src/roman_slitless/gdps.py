@@ -14,14 +14,14 @@ pixels are 1-based (crpix 2044.5); L2 pixels here are 0-based. GDPS has no prism
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 from numpy.polynomial.polynomial import polyval2d
 
-from .calib import ELEMENTS, load_absflux
+from .calib import ELEMENTS, RowSolution, edge_indices, load_absflux
 
 DATA = Path(__file__).parent / "data"
 GDPS_OPTMODEL = {"GRISM": "roman_wfi_grism_optmodel_20261214.yaml"}
@@ -84,12 +84,18 @@ def sky_to_field(ra, dec, ra0: float, dec0: float, pa0: float, k: float):
 
 @dataclass(frozen=True)
 class Pointing:
-    """WFI_CEN sky position and +Y_idl PA (deg), and the velocity-aberration scale for field angles."""
+    """WFI_CEN sky position and +Y_idl PA (deg), and the velocity-aberration scale for field angles.
+
+    `absolute`: the model's rows can be trusted as they are. Cal 1.0.x pointings put traces 15-20
+    rows off along the dispersion (2026wpy WFI04, 2026zjg WFI17); cal 1.2 ones land within a row
+    (program 1042 emission lines against DESI).
+    """
 
     ra: float
     dec: float
     pa: float
     k: float
+    absolute: bool = True
 
     @classmethod
     def from_meta(cls, meta: dict) -> Pointing:
@@ -102,11 +108,13 @@ class Pointing:
         if missing:
             raise ValueError(f"no pointing keywords ({', '.join(missing)}) to place the GDPS model")
         k = float(meta.get("VA_SCALE") or 1.0)
-        if _version(meta.get("CAL_VER")) < (1, 2):
+        absolute = _version(meta.get("CAL_VER")) >= (1, 2)
+        if not absolute:
             k = 1.0
         if str(meta.get("APERTURE", "")).upper() == "WFI_CEN" and meta.get("APER_RA") is not None:
-            return cls(float(meta["APER_RA"]), float(meta["APER_DEC"]), float(meta["PA_APER"]) % 360.0, k)
-        return cls(*wfi_cen_pointing(float(meta["RA_V1"]), float(meta["DEC_V1"]), float(meta["PA_V3"]), k), k)
+            return cls(float(meta["APER_RA"]), float(meta["APER_DEC"]), float(meta["PA_APER"]) % 360.0, k, absolute)
+        return cls(*wfi_cen_pointing(float(meta["RA_V1"]), float(meta["DEC_V1"]), float(meta["PA_V3"]), k), k,
+                   absolute)
 
 
 def _version(v) -> tuple[int, ...]:
@@ -212,20 +220,23 @@ def _table_wavelength(element: str, detector: str, index) -> np.ndarray:
     return w / 1000.0
 
 
+def _trace(ra, dec, pointing: Pointing, detector: str, element: str, index):
+    """GDPS first-order (x, y), 0-based, of sources at (ra, dec) at absflux-table indices: (n_source, n_index)."""
+    el = ELEMENTS[element.upper()]
+    sca = int(detector.upper().removeprefix("WFI"))
+    xf, yf = sky_to_field(ra, dec, pointing.ra, pointing.dec, pointing.pa, pointing.k)
+    x, y = optical_model(el.name).trace(xf, yf, sca, _table_wavelength(el.name, detector, index))
+    return x - 1.0, y - 1.0
+
+
 def predict_sky(ra, dec, pointing: Pointing, detector: str, element: str = "GRISM") -> dict:
     """GDPS first-order trace of sources at (ra, dec), in 0-based detector pixels.
 
     Returns arrays per source: `x_blue`, `y_blue`, `x_red`, `y_red` at the absflux half-plateau
-    indices `Element.i_blue` and `i_red`, and the line `x = x_mid + tilt * (y - y_mid)` fitted
-    through the trace between them.
+    indices (`calib.edge_indices`), and the line `x = x_mid + tilt * (y - y_mid)` fitted through
+    the trace between them.
     """
-    el = ELEMENTS[element.upper()]
-    model = optical_model(el.name)
-    sca = int(detector.upper().removeprefix("WFI"))
-    xf, yf = sky_to_field(ra, dec, pointing.ra, pointing.dec, pointing.pa, pointing.k)
-    idx = np.linspace(el.i_blue, el.i_red, 9)
-    x, y = model.trace(xf, yf, sca, _table_wavelength(el.name, detector, idx))
-    x, y = x - 1.0, y - 1.0
+    x, y = _trace(ra, dec, pointing, detector, element, np.linspace(*edge_indices(element, detector), 9))
     xm, ym = x.mean(1), y.mean(1)
     dy = y - ym[:, None]
     tilt = (dy * (x - xm[:, None])).sum(1) / (dy ** 2).sum(1)
@@ -254,6 +265,74 @@ class TracePrior:
         p = predict_sky(ra, dec, self.pointing, self.detector, self.element)
         dx = p["x_mid"] + p["tilt"] * (yabs - p["y_mid"]) - xabs
         return dict(dx=dx, tilt=p["tilt"], blue=p["y_blue"] - yabs, red=p["y_red"] - yabs)
+
+    def rows(self, xabs: float, yabs: float, index) -> np.ndarray:
+        """GDPS rows (absolute) of one source at WCS position (xabs, yabs), at absflux-table indices."""
+        ra, dec = self.cutout_wcs.all_pix2world([xabs - self.x0], [yabs - self.y0], 0)
+        return _trace(ra, dec, self.pointing, self.detector, self.element, index)[1][0]
+
+
+def _extend(x, xp, fp):
+    """np.interp, carried on as straight lines past both ends."""
+    o = np.argsort(xp)
+    xp, fp, x = np.asarray(xp, float)[o], np.asarray(fp, float)[o], np.asarray(x, float)
+    lo, hi = (fp[1] - fp[0]) / (xp[1] - xp[0]), (fp[-1] - fp[-2]) / (xp[-1] - xp[-2])
+    return np.where(x < xp[0], fp[0] + (x - xp[0]) * lo,
+                    np.where(x > xp[-1], fp[-1] + (x - xp[-1]) * hi, np.interp(x, xp, fp)))
+
+
+@dataclass
+class TraceSolution(RowSolution):
+    """Rows to absflux-table index along a GDPS trace, interpolated between knots.
+
+    A straight line between the edges is off by up to 3 nm near detector corners.
+    """
+
+    knot_rows: np.ndarray
+    knot_index: np.ndarray
+
+    def index(self, rows):
+        return _extend(rows, self.knot_rows, self.knot_index)
+
+    def row_of_index(self, index):
+        return _extend(index, self.knot_index, self.knot_rows)
+
+    def rows_per_index(self, rows) -> np.ndarray:
+        r, i = self.knot_rows, self.knot_index
+        return _extend(rows, 0.5 * (r[1:] + r[:-1]), np.abs(np.diff(r) / np.diff(i)))
+
+    def shifted(self, drow: float) -> TraceSolution:
+        return replace(self, y_ref=self.y_ref + drow, knot_rows=self.knot_rows + drow)
+
+
+# Absflux-table pixels between the knots of a GDPS wavelength solution.
+KNOT_STEP = 20
+
+
+def wavelength_solution(geom, xabs: float, yabs: float) -> tuple[TraceSolution, str, float]:
+    """(solution, source, dy) mapping rows to absflux-table index along the GDPS trace of a source.
+
+    geom: a `geometry.Geometry` with a `TracePrior`; (xabs, yabs) is the source's WCS position.
+    When the pointing is not `absolute`, rows shift by dy, the star planes' red-edge offset from
+    the prediction (blue edge without a red plane). Star edges otherwise set only the extraction
+    window.
+    """
+    prior = geom.prior
+    i_blue, i_red = edge_indices(geom.element, geom.detector)
+    idx = np.arange(i_blue - 2 * KNOT_STEP, load_absflux(geom.element, geom.detector).n + 2 * KNOT_STEP, KNOT_STEP)
+    rows = prior.rows(xabs, yabs, idx)
+    p = {k: float(v[0]) for k, v in prior.at(xabs, yabs).items()}
+    dy, src = 0.0, "gdps"
+    if not prior.pointing.absolute:
+        g = geom.at(xabs, yabs)
+        key = next((k for k in ("red", "blue") if geom.n.get(k, 0) >= 3 and np.isfinite(g.get(k, np.nan))), None)
+        if key is None:
+            src = "gdps, no edge offset"
+        else:
+            dy, src = g[key] - p[key], f"gdps + {key} edges"
+    stretch = abs(p["red"] - p["blue"]) / (i_red - i_blue)
+    sol = TraceSolution(geom.element, geom.detector, yabs + p["red"] + dy, i_red, stretch, rows + dy, idx)
+    return sol, src, float(dy)
 
 
 def trace_prior(cut) -> TracePrior:

@@ -20,11 +20,13 @@ from .calib import (
     Absflux,
     FluxTie,
     RowSolution,
+    edge_indices,
     load_absflux,
     optmodel_stretch,
     synth_ab,
 )
 from .cutout import Cutout
+from .gdps import wavelength_solution
 from .geometry import Geometry, box_profile, edge_crossings, isolation, trace_line
 
 GRID = np.arange(-16, 16.001, 0.1)
@@ -243,15 +245,16 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
 def solve_rows(element: str, detector: str, y_blue: float, y_red: float, fallback: RowSolution | None,
                tolerance: float = 0.05):
     """(solution, source): from measured edges when they are trustworthy, else from the fallback."""
-    el = ELEMENTS[element]
+    i_blue, i_red = edge_indices(element, detector)
+    n = i_red - i_blue
     both = np.isfinite(y_blue) and np.isfinite(y_red)
-    if both and (fallback is None or abs(abs(y_red - y_blue) / (fallback.stretch * el.n_index) - 1) < tolerance):
+    if both and (fallback is None or abs(abs(y_red - y_blue) / (fallback.stretch * n) - 1) < tolerance):
         return RowSolution.from_edges(element, detector, y_blue, y_red), "edges"
     if fallback is None:
         return None, "none"
-    if np.isfinite(y_red) and abs(y_red - fallback.y_red) < 0.05 * el.n_index * fallback.stretch:
+    if np.isfinite(y_red) and abs(y_red - fallback.y_red) < 0.05 * n * fallback.stretch:
         return RowSolution.from_red_edge(element, detector, y_red, fallback.stretch), "red edge"
-    if np.isfinite(y_blue) and abs(y_blue - fallback.y_blue) < 0.05 * el.n_index * fallback.stretch:
+    if np.isfinite(y_blue) and abs(y_blue - fallback.y_blue) < 0.05 * n * fallback.stretch:
         return fallback.shifted(y_blue - fallback.y_blue), "blue edge"
     return fallback, "geometry"
 
@@ -259,6 +262,7 @@ def solve_rows(element: str, detector: str, y_blue: float, y_red: float, fallbac
 def geometry_solution(geom: Geometry, xabs: float, yabs: float, y_direct_abs: float | None = None) -> RowSolution:
     """Row solution predicted by the star planes at an absolute position (rows in absolute detector y)."""
     el = ELEMENTS[geom.element]
+    i_blue, i_red = edge_indices(el.name, geom.detector)
     g = geom.at(xabs, yabs)
     y = yabs if y_direct_abs is None else y_direct_abs
     blue_ok = geom.n.get("blue", 0) >= 3 and np.isfinite(g["blue"])
@@ -266,12 +270,12 @@ def geometry_solution(geom: Geometry, xabs: float, yabs: float, y_direct_abs: fl
     if blue_ok and red_ok and el.name == "PRISM":
         return RowSolution.from_edges(el.name, geom.detector, y + g["blue"], y + g["red"])
     if red_ok:
-        stretch = (abs(g["red"] - g["blue"]) / el.n_index if blue_ok
+        stretch = (abs(g["red"] - g["blue"]) / (i_red - i_blue) if blue_ok
                    else optmodel_stretch(el.name, geom.detector, xabs, yabs))
         return RowSolution.from_red_edge(el.name, geom.detector, y + g["red"], stretch)
     if blue_ok:
         stretch = optmodel_stretch(el.name, geom.detector, xabs, yabs)
-        return RowSolution(el.name, geom.detector, y + g["blue"], el.i_blue, stretch)
+        return RowSolution(el.name, geom.detector, y + g["blue"], i_blue, stretch)
     raise ValueError("the star geometry has no edge planes")
 
 
@@ -279,7 +283,8 @@ def tie_2mass(cut: Cutout, tm: pd.DataFrame, xs, ys, geom: Geometry, table: Absf
               jmax: float = 15.8) -> tuple[FluxTie, pd.DataFrame]:
     """Synthetic J and H of 2MASS stars' traces against their catalogue magnitudes.
 
-    tm: 2MASS rows (j_m, h_m, ph_qual) matching the cutout positions xs, ys. Falls back to the
+    tm: 2MASS rows (j_m, h_m, ph_qual) matching the cutout positions xs, ys. Wavelengths follow
+    the target's: GDPS when `geom` has a prior, else each star's own edges. Falls back to the
     element's typical offsets (DEFAULT_TIE) when no star qualifies.
     """
     el = ELEMENTS[cut.element]
@@ -302,10 +307,13 @@ def tie_2mass(cut: Cutout, tm: pd.DataFrame, xs, ys, geom: Geometry, table: Absf
         if not iso < el.isolation[1]:
             continue
         prof = box_profile(d, line, rows, el.box)
-        top, bot = edge_crossings(prof, rows, el)
-        yb, yr = (top, bot) if el.blue_up else (bot, top)
-        fb = geometry_solution(geom, x + cut.x0, y + cut.y0)
-        sol, src = solve_rows(el.name, cut.detector, yb + cut.y0, yr + cut.y0, fb)
+        if geom.prior is not None:
+            sol, src, _ = wavelength_solution(geom, x + cut.x0, y + cut.y0)
+        else:
+            top, bot = edge_crossings(prof, rows, el)
+            yb, yr = (top, bot) if el.blue_up else (bot, top)
+            fb = geometry_solution(geom, x + cut.x0, y + cut.y0)
+            sol, src = solve_rows(el.name, cut.detector, yb + cut.y0, yr + cut.y0, fb)
         if sol is None:
             continue
         wl, sens = sol.evaluate(rows + cut.y0, table)

@@ -52,6 +52,10 @@ def prism_frame(seed=1, sn_amp=0.3, noise=0.05, nstars=30):
 
 
 def flat_absflux(element="PRISM", detector="WFI04", sens=1e19):
+    """Flat sensitivity; the grism table cuts off after index 846, so its red edge is at 846.5."""
     n = 195 if element == "PRISM" else 886
     w = np.linspace(751, 1796, n) if element == "PRISM" else np.linspace(1000.5, 1959.3, n)
-    return Absflux(element, detector, w, np.full(n, sens))
+    s = np.full(n, sens)
+    if element == "GRISM":
+        s[847:] = 0.0
+    return Absflux(element, detector, w, s)

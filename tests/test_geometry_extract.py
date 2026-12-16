@@ -71,7 +71,7 @@ def test_reduce_frame_end_to_end(monkeypatch):
     m = fs.meta
     assert m["wavelength_from"] == "edges"
     assert m["y_blue"] == pytest.approx(cut.ypix + Y0 + TRUTH["blue"], abs=1.0)
-    stretch = (TRUTH["blue"] - TRUTH["red"]) / ELEMENTS["PRISM"].n_index
+    stretch = (TRUTH["blue"] - TRUTH["red"]) / (ELEMENTS["PRISM"].i_red - ELEMENTS["PRISM"].i_blue)
     mid = fs.rows.frac.between(0.15, 0.85)
     assert np.nanmedian(fs.rows.flam[mid]) == pytest.approx(stretch / 1e19, rel=0.03)
     assert fs.rows.wavelength_nm[mid].between(751, 1796).all()

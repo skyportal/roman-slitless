@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import roman_slitless.calib as calib
-from roman_slitless.calib import ELEMENTS, FluxTie, RowSolution, optmodel_stretch, synth_ab
+from roman_slitless.calib import ELEMENTS, FluxTie, RowSolution, edge_indices, optmodel_stretch, synth_ab
 
 from .synth import flat_absflux
 
@@ -12,9 +12,20 @@ def test_row_solution_maps_edges_to_table_edges(element):
     el = ELEMENTS[element]
     yb, yr = (1105.0, 922.0) if el.blue_up else (500.0, 1380.0)
     sol = RowSolution.from_edges(element, "WFI04", yb, yr)
-    assert sol.index([yb, yr]) == pytest.approx([el.i_blue, el.i_red])
+    assert sol.index([yb, yr]) == pytest.approx(edge_indices(element, "WFI04"))
     assert sol.y_blue == pytest.approx(yb) and sol.y_red == pytest.approx(yr)
     assert sol.row_of_index(sol.index(1000.0)) == pytest.approx(1000.0)
+
+
+def test_grism_red_edge_follows_each_tables_cutoff():
+    """The CRDS grism cutoff is 1918 nm on WFI01 but 1906 nm on WFI17, where 1014/1042 star edges also end."""
+    assert edge_indices("PRISM", "WFI17") == (ELEMENTS["PRISM"].i_blue, ELEMENTS["PRISM"].i_red)
+    blue, red = zip(*(edge_indices("GRISM", f"WFI{d:02d}") for d in (1, 11, 17)))
+    assert blue == (-0.5, -0.5, -0.5)
+    assert red == pytest.approx((846.5, 845.6, 835.6), abs=0.1)
+    w01, _ = calib.load_absflux("GRISM", "WFI01").at(red[0])
+    w17, _ = calib.load_absflux("GRISM", "WFI17").at(red[2])
+    assert (w01, w17) == pytest.approx((1917.7, 1906.0), abs=0.2)
 
 
 def test_red_edge_solution_matches_edge_solution():
@@ -56,7 +67,9 @@ def test_optmodel_stretch_for_a_linear_dispersion(monkeypatch):
     tab = flat_absflux("GRISM", "WFI11")
     monkeypatch.setattr(calib, "_optmodel", lambda element: model)
     monkeypatch.setattr(calib, "load_absflux", lambda *a, **k: tab)
-    (w0, w1), _ = tab.at([0, 846.5])
+    i_red = edge_indices("GRISM", "WFI11")[1]
+    assert i_red == pytest.approx(846.5, abs=0.05)
+    (w0, w1), _ = tab.at([0, i_red])
     s = optmodel_stretch("GRISM", "WFI11", 1000.0, 3000.0)
     assert isinstance(s, float)
-    assert s == pytest.approx(90 * (w1 - w0) / 1000 / 846.5)
+    assert s == pytest.approx(90 * (w1 - w0) / 1000 / i_red)

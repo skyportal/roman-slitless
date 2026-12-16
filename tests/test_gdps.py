@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -5,8 +6,9 @@ import pytest
 
 import roman_slitless.pipeline as pl
 from roman_slitless import gdps
+from roman_slitless.calib import edge_indices, load_absflux
 from roman_slitless.cutout import Cutout
-from roman_slitless.geometry import PRIOR_DX_SEARCH, fit_geometry, star_traces
+from roman_slitless.geometry import PRIOR_DX_SEARCH, Geometry, fit_geometry, star_traces
 
 from .synth import TRUTH, X0, Y0, dx_true, prism_frame
 
@@ -41,8 +43,10 @@ def test_pointing_from_meta():
                 PA_APER=149.0, VA_SCALE=VA, CAL_VER="1.2.0")
     p = gdps.Pointing.from_meta(meta)
     assert (p.ra, p.dec, p.pa, p.k) == pytest.approx((*gdps.wfi_cen_pointing(*V1, VA), VA))
-    # Cal 1.0.x V1 keywords are already de-aberrated.
-    assert gdps.Pointing.from_meta({**meta, "CAL_VER": "1.0.2"}).k == 1.0
+    assert p.absolute
+    # Cal 1.0.x V1 keywords are already de-aberrated, and their rows are not trusted.
+    old = gdps.Pointing.from_meta({**meta, "CAL_VER": "1.0.2"})
+    assert old.k == 1.0 and not old.absolute
     p = gdps.Pointing.from_meta({**meta, "APERTURE": "WFI_CEN"})
     assert (p.ra, p.dec, p.pa) == (14.0, -70.3, 149.0)
     with pytest.raises(ValueError, match="pointing keywords"):
@@ -50,7 +54,7 @@ def test_pointing_from_meta():
 
 
 def test_gdps_places_a_1014_star_trace():
-    """GDPS from the pointing lands within 2.7 px in y and 4.4 px in x of a measured 1014 trace."""
+    """GDPS from the pointing lands within 1.7 px in y and 4.4 px in x of a measured 1014 trace."""
     cut = Cutout.from_fits(FIXTURE)
     prior = gdps.trace_prior(cut)
     x, y = cut.world_to_pix(*STAR)
@@ -59,7 +63,7 @@ def test_gdps_places_a_1014_star_trace():
     s = t.iloc[0]
     assert s.isolation < 0.05 and s.length == pytest.approx(874.6, abs=1.0)
     # The prediction, in WCS-relative terms, and where the strip puts the trace.
-    assert (s.prior_dx, s.prior_tilt, s.prior_blue, s.prior_red) == pytest.approx((64.04, 0.01443, -466.65, 409.16),
+    assert (s.prior_dx, s.prior_tilt, s.prior_blue, s.prior_red) == pytest.approx((64.04, 0.01443, -466.65, 408.26),
                                                                                   abs=0.02)
     assert (s.dx, s.tilt, s.blue, s.red) == pytest.approx((68.47, 0.01412, -468.04, 406.54), abs=0.3)
     assert s.dx - s.prior_dx == pytest.approx(4.4, abs=0.3)
@@ -67,11 +71,53 @@ def test_gdps_places_a_1014_star_trace():
     assert abs(s.dx - s.prior_dx) < PRIOR_DX_SEARCH[1] / 4
 
 
+def test_gdps_wavelengths_follow_the_model():
+    """Wavelengths along the 1014 star's trace are GDPS's, whatever the star planes' edges say."""
+    cut = Cutout.from_fits(FIXTURE)
+    prior = gdps.trace_prior(cut)
+    x, y = cut.world_to_pix(*STAR)
+    xabs, yabs = float(x[0]) + cut.x0, float(y[0]) + cut.y0
+    edges = dict(blue=[-7.0, 0, 0], red=[-9.0, 0, 0])
+    geom = Geometry("GRISM", "WFI11", coef=dict(dx=[0.0, 0, 0], tilt=[0.0, 0, 0], **edges),
+                    n=dict(dx=5, tilt=5, blue=5, red=5), prior=prior)
+    sol, src, dy = gdps.wavelength_solution(geom, xabs, yabs)
+    assert (src, dy) == ("gdps", 0.0)
+    xf, yf = gdps.sky_to_field(*STAR, prior.pointing.ra, prior.pointing.dec, prior.pointing.pa, prior.pointing.k)
+    wl = np.linspace(1.01, 1.9, 90)
+    _, ym = gdps.optical_model("GRISM").trace(xf, yf, 11, wl)
+    got, sens = sol.evaluate(ym[0] - 1.0, load_absflux("GRISM", "WFI11"))
+    assert np.max(np.abs(got - 1000 * wl)) < 0.05
+    assert sol.index(sol.y_red) == pytest.approx(edge_indices("GRISM", "WFI11")[1])
+    # Per-row sensitivity divides by the local rows per table pixel.
+    _, s_tab = load_absflux("GRISM", "WFI11").at(sol.index(ym[0, 45] - 1.0))
+    local = 0.02 / np.diff(sol.index(ym[0, 45] - 1.0 + np.array([-0.01, 0.01])))[0]
+    assert sens[45] == pytest.approx(s_tab / local, rel=1e-3)
+
+    # Before cal 1.2 the rows move with the stars' red edges, or the blue edges without a red plane.
+    geom.prior = replace(prior, pointing=replace(prior.pointing, absolute=False))
+    sol2, src, dy = gdps.wavelength_solution(geom, xabs, yabs)
+    assert (src, dy) == ("gdps + red edges", pytest.approx(-9.0))
+    assert sol2.y_red == pytest.approx(sol.y_red - 9.0) and sol2.stretch == pytest.approx(sol.stretch)
+    assert sol2.index(1500.0 - 9.0) == pytest.approx(sol.index(1500.0))
+    geom.n["red"] = 2
+    assert gdps.wavelength_solution(geom, xabs, yabs)[1:] == ("gdps + blue edges", pytest.approx(-7.0))
+    geom.n["blue"] = 0
+    assert gdps.wavelength_solution(geom, xabs, yabs)[1:] == ("gdps, no edge offset", 0.0)
+
+
 class ShiftedTruth:
     """The synthetic frame's true geometry, offset as a model with a pointing error would be."""
 
+    pointing = gdps.Pointing(0.0, 0.0, 0.0, 1.0)
+
     def __init__(self, ox: float, oy: float):
         self.ox, self.oy = ox, oy
+
+    def rows(self, xabs, yabs, index):
+        """Rows at table indices, linear between the true edges."""
+        p = self.at(xabs, yabs)
+        i_blue, i_red = edge_indices("PRISM", "WFI04")
+        return yabs + p["blue"][0] + (np.asarray(index) - i_blue) / (i_red - i_blue) * (p["red"][0] - p["blue"][0])
 
     def at(self, xabs, yabs):
         xabs = np.atleast_1d(np.asarray(xabs, float))
@@ -98,9 +144,13 @@ def test_prior_seeds_star_traces_and_geometry():
 
 @pytest.mark.parametrize("ox, model", [(7.0, "gdps"), (60.0, "stars")])
 def test_reduce_frame_falls_back_when_the_prior_finds_no_stars(monkeypatch, ox, model):
+    """GDPS is the default route; it gives way to the wide search when its window finds no stars."""
     monkeypatch.setattr(pl, "GDPS_OPTMODEL", {"PRISM": "test"})
     monkeypatch.setattr(pl, "trace_prior", lambda cut: ShiftedTruth(ox, 0.0))
     cut, stars = prism_frame(sn_amp=1.0)
-    m = pl.reduce_frame(cut, stars, gdps=True).meta
+    m = pl.reduce_frame(cut, stars).meta
     assert m["trace_model"] == model
+    assert m["wavelength_from"].startswith("gdps") == (model == "gdps")
+    if model == "gdps":
+        assert pl.reduce_frame(cut, stars, gdps=False).meta["trace_model"] == "stars"
     assert m["trace_dx"] == pytest.approx(dx_true(cut.xpix + X0), abs=0.1)

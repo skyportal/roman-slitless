@@ -21,7 +21,7 @@ targets on L1 exposures, which carry no WCS.
 ```bash
 uv run roman-slitless find 243.8978 57.7320
 uv run roman-slitless extract 243.8978 57.7320 --elements PRISM -o out/2026wpy --plot
-uv run roman-slitless extract 243.8978 57.7320 --elements GRISM --gdps -o out/2026wpy-grism
+uv run roman-slitless extract 243.8978 57.7320 --elements GRISM -o out/2026wpy-grism
 uv run roman-slitless payload out/2026wpy/prism_combined.csv out/2026wpy/summary.json --obj-id 2026wpy --instrument-id 1201
 ```
 
@@ -50,9 +50,10 @@ For each exposure:
    are measured relative to the WCS positions, so a WCS offset common to the frame cancels. A
    frame whose stars show a second image across the dispersion (a pointing jump during the
    exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it anyway.
-   With `gdps=True` (`--gdps`), grism traces are first placed from the exposure pointing with the
-   SSC GDPS optical model (see below), and the stars are searched within ±20 px of that and over
-   its predicted edges ±60 rows. The planes then fit measured minus predicted.
+   Grism traces are first placed from the exposure pointing with the SSC GDPS optical model (see
+   below), and the stars are searched within ±20 px of that and over its predicted edges ±60 rows.
+   The planes then fit measured minus predicted. `gdps=False` (`--no-gdps`) searches the wide
+   window about the WCS positions instead, as the prism always does.
 2. **Cross-dispersion profile.** The de-tilted profiles of the brightest isolated stars are
    stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
    defines stellar trace fluxes.
@@ -63,7 +64,10 @@ For each exposure:
    that runs to the ±2 px limit has locked onto a host or neighbour, so it is ignored.
 4. **Wavelengths.** The CRDS absflux table is mapped onto rows between the target's own
    half-plateau edges when it is bright enough. Otherwise the edges come from the star planes, and
-   the grism stretch from the CRDS optical model when star blue edges are scarce.
+   the grism stretch from the CRDS optical model when star blue edges are scarce. Grism
+   wavelengths come from the GDPS dispersion instead (see [Wavelengths from GDPS](#wavelengths-from-gdps)),
+   unless `--no-gdps` is given or the frame falls back to the wide search. The grism red edge is
+   placed at each detector's own table cutoff (`calib.edge_indices`).
 5. **Flux.** Per-row counts are divided by the CRDS sensitivity per row. A 2MASS tie then
    compares synthetic J and H of 2MASS stars' traces in the same frame with their catalogue
    magnitudes, applied as a factor linear in wavelength. Raw CRDS fluxes are 0.4–0.7 mag faint.
@@ -74,7 +78,7 @@ For each exposure:
 ## GDPS trace model
 
 The L2 grism WCS can put a star's trace 70–280 px from where it lands, depending on the detector,
-so the default search spans ±260 px in x and −640..+530 rows. The SSC GDPS optical model
+so the wide search spans ±260 px in x and −640..+530 rows. The SSC GDPS optical model
 ([RomanSpaceTelescope/GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model),
 MIT, configuration `roman_wfi_grism_optmodel_20261214.yaml` shipped in `roman_slitless/data`)
 predicts it from the pointing instead. `gdps.py` evaluates the model the same way the upstream
@@ -90,12 +94,45 @@ Measured minus GDPS on isolated stars:
 | 2026zjg grism 149 s, WFI17 (cal 1.0.2, BORESIGHT), plane offsets | −4.0 px | −11 rows | −24 rows |
 | 2026aaqg grism 6 × 98 s, WFI11/12 (cal 1.2.0, WFI_CEN), plane offsets | +0.6 to +1.8 px | −1.2 to +2.5 rows | −14 to +10 rows |
 
-Against the default search, the GDPS route gives J 21.19, H 21.74 for 2026wpy (default J 21.20, H 21.72),
-J 19.36, H 19.29 for 2026zjg without a host model (19.35, 19.29), and 2026aaqg H within 0.05 mag
-frame by frame. The doubled frames among these are still refused.
+The red edges in this table are measured against a fixed table index of 846.5 (1917.7 nm). Against
+each detector's own cutoff, the 1042 per-detector medians (cal 1.2.0, WFI_CEN) run from −5.4 to
++1.2 rows (median −0.4), and 1014 gives −1.3, +0.5, −2.4 and −2.2 rows on WFI11, WFI15, WFI16 and WFI17.
+
+Against the wide search (`--no-gdps`), the GDPS route gives J 21.18, H 21.76 for 2026wpy (J 21.20,
+H 21.74), J 19.37, H 19.25 for 2026zjg without a host model (19.37, 19.25), and 2026aaqg H within
+0.05 mag frame by frame. The doubled frames among these are still refused.
 `trace_model` in each frame's summary says which route placed it. If the GDPS-seeded search finds fewer
-than three isolated stars, the frame falls back to the default search. GDPS has no prism model
-yet, so prism frames always use the default.
+than three isolated stars, or the cutout has no WCS or pointing keywords, the frame falls back to
+the wide search. GDPS has no prism model yet, so prism frames always use the wide search.
+
+### Wavelengths from GDPS
+
+Star edges show where the throughput ends, which is not a fixed wavelength. The CRDS grism table
+cuts off at index 846.5 (1917.7 nm) on WFI01 and WFI10 but at 835.6 (1906 nm) on WFI16–18, and
+1042 star edges follow it. Mapping every detector's red edge to 846.5 stretched the edge-based
+wavelengths of 2026zjg (WFI17) by 1.1%, which put them 11 nm red at 1.8 µm.
+
+`gdps.wavelength_solution` maps rows to wavelength along the GDPS trace of the target, which
+matches DESI emission lines in program 1042 to 0.3 nm, and the 2MASS tie stars get the same
+treatment. The star planes still set the trace position, tilt and extraction window.
+Cal 1.2 pointings use the model's rows as they are. Cal 1.0.x pointings put traces 15–20 rows off
+along the dispersion, so those rows are shifted by the star planes' red-edge offset from the table
+cutoff (`wavelength_dy` in the frame summary).
+
+Edge-based minus GDPS wavelengths at the target, in nm at 1.1 / 1.4 / 1.8 µm. GDPS is placed from
+the pointing for 2026aaqg, and shifted by the red-edge offset for the cal 1.0.2 frames:
+
+| Frame | Edges, fixed red index | Edges, per-detector red index (`--no-gdps`) |
+|---|---|---|
+| 2026wpy WFI04 (`…085001002001`) | −4.2 / −1.6 / +2.0 | −4.5 / −2.9 / −0.8 |
+| 2026zjg WFI17 (`…086001002001`) | +3.8 / +7.0 / +11.2 | +2.5 / +1.7 / +0.8 |
+| 2026aaqg WFI11, 4 frames | +4.5..+5.2 / +2.5..+6.1 / 0.0..+7.2 | +4.4..+5.1 / +2.1..+5.6 / −0.9..+6.4 |
+| 2026aaqg WFI12, 2 frames (target's own edges) | −9.1..−7.0 / −3.4..+4.9 / +4.5..+20.9 | −9.6..−7.5 / −5.4..+2.8 / +0.3..+16.6 |
+
+On the same frames the GDPS wavelengths follow the model to 0.1 nm (knots every 20 table pixels;
+a straight line between the edges would be off by up to 3 nm near detector corners). Edge-based
+wavelengths take their stretch from the star planes or from the target's own edges, which leaves
+the 2026aaqg scatter above.
 
 ## Whole-field grism extraction
 
@@ -143,7 +180,7 @@ The hand reductions were done for the same exposures, and their spectra were pos
 | Target | Data | Package | Hand reduction |
 |---|---|---|---|
 | SN 2026wpy (IIP) | prism 149 s, WFI04, live from MAST | J 21.01, H 21.40; bins within 3% | J 21.00, H 21.36 |
-| SN 2026wpy | grism 149 s, WFI04 | J 21.20, H 21.72 (S/N 4 per 25 nm bin) | scaled to the prism |
+| SN 2026wpy | grism 149 s, WFI04 | J 21.18, H 21.76 (S/N 4 per 25 nm bin) | scaled to the prism |
 | SN 2026zjg (Ia, bright host) | prism 149 s, WFI17 | J 19.71, H 19.73 (LS host) | J 19.84 with a 2-D host model; 19.37 without |
 | SN 2026aaqg (Ia, J 21.8 on a bright host) | grism 6 × 98 s, WFI11/12 | not reproduced | J 21.83 ± 0.09 |
 
