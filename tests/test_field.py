@@ -236,6 +236,8 @@ def test_roman_sources_take_legacy_photoz_and_both_adds_what_legacy_lacks():
     assert b.id.tolist() == [11, 12, 3]
     assert b.mag_f146.iloc[0] == 18.6 and np.isnan(b.mag_f146.iloc[1])
     assert b.origin.tolist() == ["both", "legacy", "roman"] and b.ls_id.iloc[2] == -1
+    e = catalog.legacy_plus_roman(ls.iloc[:0], src)
+    assert e.id.tolist() == [1, 2, 3] and set(e.origin) == {"roman"}
 
 
 def test_field_init_passes_the_catalogue_choice(monkeypatch, capsys):

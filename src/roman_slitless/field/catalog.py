@@ -241,7 +241,8 @@ def legacy_plus_roman(ls: pd.DataFrame, src: pd.DataFrame) -> pd.DataFrame:
     cat.loc[i, ["gaia_id", "n_det"]] = src[["gaia_id", "n_det"]].values[j]
     cat.loc[i, "origin"] = "both"
     rest = src.drop(index=j)
-    ra0, dec0 = float(np.median(ls.ra)), float(np.median(ls.dec))
+    ref = ls if len(ls) else src  # Legacy is empty in the Magellanic Clouds
+    ra0, dec0 = float(np.median(ref.ra)), float(np.median(ref.dec))
     lx, ly = imaging.tangent(ls.ra.values, ls.dec.values, ra0, dec0)
     rx, ry = imaging.tangent(rest.ra.values, rest.dec.values, ra0, dec0)
     reach = np.maximum(imaging.FRAGMENT * np.nan_to_num(ls.shape_r.values), LEGACY_MATCH)
