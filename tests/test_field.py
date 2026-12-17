@@ -66,6 +66,23 @@ def test_neighbour_model_recovers_blended_trace():
     assert np.nanmedian(counts[0] / own) == pytest.approx(40.0, rel=0.05)
 
 
+
+def test_crowding_is_the_median_neighbour_light_over_a_source_own():
+    nx, rows = 160, np.arange(50, 350)
+
+    def frame(xs, counts):
+        srcs = {i: extract.Source(rows, np.full(len(rows), x), 4, 1.2, nx) for i, x in enumerate(xs)}
+        S = {i: np.full(len(rows), c) for i, c in enumerate(counts)}
+        M = np.zeros((400, nx))
+        for i, s in srcs.items():
+            extract.paint(M, s, S[i])
+        return extract.crowding(M, srcs, S)
+
+    assert frame([20.0, 70.0, 120.0], [5.0, 5.0, 5.0]) == pytest.approx(0.0, abs=1e-6)
+    # faint stars on the trace of a bright one: the median source holds its bright neighbour's light
+    assert frame([70.0, 70.5, 71.0, 71.5, 72.0], [100.0, 1.0, 1.0, 1.0, 1.0]) > extract.CROWDED_OVERLAP
+
+
 def test_frame_spectrum_returns_flat_flux():
     wl, sens = gdps.absflux("WFI01")
     lam_um = extract.LAM

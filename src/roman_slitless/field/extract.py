@@ -30,6 +30,17 @@ sources). Rows whose two side bands disagree by more than SIDE_SIGMA are dropped
 is corrected for missing pixels by the source profile. Box half-width follows the source size.
 
 Without the masks, the same line search on negated spectra finds as many lines as on the real ones.
+
+Crowded frames: where the median source's box holds more than CROWDED_OVERLAP times its own light in
+neighbours' models after the first pass (1013: 0.3; 1042: 0.8 with Legacy sources, up to 9 with
+Roman's; 1047 in the LMC: 97-150), the neighbour mask covers nearly every pixel and almost no source
+keeps a spectrum. Such a frame paints no source brighter than its photometry predicts (its own
+extraction is mostly other stars' light), masks only where the neighbours' model exceeds
+CROWDED["contam_sigma"] times the pixel error, and runs more passes. On a 400-column strip of the
+densest 1047 frame (5,679 sources) that gives 1,755 spectra against 22, with 159 objects with a line
+at S/N >= 7 against 34 in the negated spectra. Loosening the mask with the default model gives 79
+against 76. The residual of the subtracted frame stays near 5 sigma per pixel either way: the traces
+of stars below the catalogue limit set the floor.
 """
 
 from __future__ import annotations
@@ -56,6 +67,8 @@ ZMAG_MASK = 23.5  # z (AB) of sources whose zeroth orders are masked
 BAND_NM = {"mag_z": 920.0, "mag_w1": 3400.0, **{f"mag_{b.lower()}": v for b, v in PIVOT.items()}}
 ZEROTH_PAD = (2, 8)  # x, y margins (px) about a predicted zeroth-order streak, grown for sources brighter than z = 20
 PHOT_CAP = 4.0
+CROWDED_OVERLAP = 30.0  # median neighbour-over-own model light in a box beyond which a frame is crowded
+CROWDED = dict(phot_cap=1.0, contam_sigma=10.0, npass=5)  # PHOT_CAP, CONTAM_SIGMA and NPASS on crowded frames
 BRIGHT_T = 0.04  # DN/s per pixel, about 3.5 sigma of a 31-row median
 SIDE_SIGMA = 5.0
 CONTAM_SIGMA = 2.0
@@ -232,7 +245,7 @@ def smooth_counts(c, box_frac):
     return np.clip(t, 0, None)
 
 
-def box_extract(img, e2, s: Source, M=None, S=None, bright=None):
+def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: float = CONTAM_SIGMA):
     """Box counts and variance per row; with a model M and this source's S, masks pixels its neighbours dominate.
 
     bright: the frame median-smoothed along the dispersion; pixels above BRIGHT_T that the source's
@@ -250,9 +263,9 @@ def box_extract(img, e2, s: Source, M=None, S=None, bright=None):
     if M is not None:
         ob = M[rr, s.cols[b]] - S[b][:, None] * s.pbox[b]
         os_ = M[rr, s.scol[b]] - S[b][:, None] * s.pside[b]
-        box = np.where(ob > CONTAM_SIGMA * np.sqrt(ebox), np.nan, box)
+        box = np.where(ob > contam_sigma * np.sqrt(ebox), np.nan, box)
         # The background in the box is sky alone, so the source's own wing light leaves the side bands.
-        sd = np.where(os_ > CONTAM_SIGMA * np.sqrt(eside), np.nan, sd) - S[b][:, None] * s.pside[b]
+        sd = np.where(os_ > contam_sigma * np.sqrt(eside), np.nan, sd) - S[b][:, None] * s.pside[b]
         if bright is not None:
             bb, bs = bright[rr, s.cols[b]], bright[rr, s.scol[b]]
             box = np.where((bb > BRIGHT_T) & (S[b][:, None] * s.pbox[b] < 0.5 * bb), np.nan, box)
@@ -330,14 +343,25 @@ class Sensitivity:
         return np.nan_to_num(c)
 
 
-def model_counts(c, box_frac, phot):
-    """Counts per row to paint: the smoothed extraction capped at PHOT_CAP x photometry.
+def model_counts(c, box_frac, phot, cap: float = PHOT_CAP):
+    """Counts per row to paint: the smoothed extraction capped at cap x photometry.
 
     Photometry alone where the extraction is mostly empty (saturated stars).
     """
     if np.isfinite(c).mean() < 0.3:
         return phot
-    return np.minimum(smooth_counts(c, box_frac), PHOT_CAP * phot + 1e-3)
+    return np.minimum(smooth_counts(c, box_frac), cap * phot + 1e-3)
+
+
+def crowding(M, srcs: dict, S: dict) -> float:
+    """Median over sources of the neighbours' model light in a source's box over its own."""
+    r = []
+    for i, s in srcs.items():
+        own = S[i] * s.box_frac
+        with np.errstate(invalid="ignore"):
+            r.append(np.nanmedian((box_sum(M, s) - own) / np.maximum(own, 1e-3)))
+    r = np.asarray(r, float)
+    return float(np.nanmedian(r)) if np.isfinite(r).any() else 0.0
 
 
 def box_sum(img, s: Source):
@@ -459,16 +483,25 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     counts, var = {}, {}
     for i, s in srcs.items():
         counts[i], var[i] = box_extract(d, e2, s)
-    for _ in range(NPASS - 1):
-        S = {i: model_counts(counts[i], s.box_frac, S_phot[i]) for i, s in srcs.items()}
+    cap, contam, npass, crowd = PHOT_CAP, CONTAM_SIGMA, NPASS, None
+    k = 0
+    while k < npass - 1:
+        S = {i: model_counts(counts[i], s.box_frac, S_phot[i], cap) for i, s in srcs.items()}
         M = np.zeros_like(d)
         for i, s in srcs.items():
             paint(M, s, S[i])
+        if crowd is None:
+            crowd = crowding(M, srcs, S)
+            summary.update(crowding=round(crowd, 2), crowded=crowd > CROWDED_OVERLAP)
+            if crowd > CROWDED_OVERLAP:
+                cap, contam, npass = CROWDED["phot_cap"], CROWDED["contam_sigma"], CROWDED["npass"]
+                continue
         R = d - M
         for i, s in srcs.items():
             paint(R, s, S[i])  # this source's own first order back in
-            counts[i], var[i] = box_extract(R, e2, s, M, S[i], bright)
+            counts[i], var[i] = box_extract(R, e2, s, M, S[i], bright, contam)
             paint(R, s, S[i], -1.0)
+        k += 1
 
     recs, C, V, Z, K = [], [], [], [], []
     for i, s in srcs.items():
