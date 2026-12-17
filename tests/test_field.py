@@ -213,6 +213,33 @@ def test_merge_keeps_repeated_sources_and_drops_noise():
     assert abs(bright.ra - 268.0) * 3600 * 0.43 < 0.05 and abs(bright.dec - 64.8) * 3600 < 0.05
 
 
+def test_one_detection_is_enough_only_where_one_frame_covers_the_source():
+    rng = np.random.default_rng(3)
+    deep, single = _square(268.0, 64.8), _square(268.5, 64.8)
+    fr = pd.DataFrame(dict(obs_id=[f"r0101401001001001{k:03d}_0001_wfi01_f146" for k in range(4)]
+                           + ["r0101401002001001001_0001_wfi01_f158"],
+                           filters=["F146"] * 4 + ["F158"], s_region=[deep] * 4 + [single], why=""))
+    rows = []
+    for (ra, f, flux) in [(268.5, fr.obs_id[4], 1000.0), (268.52, fr.obs_id[4], 100.0), (268.02, fr.obs_id[0], 1000.0)]:
+        rows.append(dict(ra=ra, dec=64.8, flux=flux, flux_err=20.0, r50=0.0, extended=False,
+                         band=f.rsplit("_", 1)[1].upper(), exposure=f.rsplit("_", 2)[0]))
+    for k in range(4):  # a source in all four deep frames
+        rows.append(dict(ra=268.0 + rng.normal(0, 0.02) / 3600 / 0.43, dec=64.81, flux=300.0, flux_err=20.0, r50=0.0,
+                         extended=False, band="F146", exposure=fr.obs_id[k].rsplit("_", 2)[0]))
+    src = imaging.merge(pd.DataFrame(rows), fr)
+    # the S/N 50 single in the one-frame area stays; S/N 5 there and S/N 50 seen once of four frames do not
+    assert sorted(np.round(src.ra, 2).tolist()) == [268.0, 268.5] and src.n_det.tolist().count(1) == 1
+
+    # near a G = 10 star (star_radius 50 arcsec) a single detection is dropped unless it is that star
+    c = np.cos(np.radians(64.8))
+    det = pd.DataFrame(dict(ra=268.5 + np.array([0.0, 20.0, 120.0]) / 3600 / c, dec=64.8, flux=[5e5, 1000.0, 1000.0],
+                            flux_err=20.0, r50=0.0, extended=False, band="F158",
+                            exposure=fr.obs_id[4].rsplit("_", 2)[0]))
+    gaia = pd.DataFrame(dict(id=[7], ra=[268.5], dec=[64.8], mag=[10.0]))
+    out = imaging.sources(det, fr, gaia, 25.5)
+    assert np.round((out.ra - 268.5) * 3600 * c).tolist() == [0.0, 120.0] and out.gaia_id.tolist() == [7, -1]
+
+
 def test_roman_ids_are_unique_and_clear_of_legacy():
     ra, dec = np.array([0.0, 359.99999, 268.0, 268.0]), np.array([-89.9, 10.0, 64.8, 64.8 + 0.02 / 3600])
     ids = imaging.roman_ids(ra, dec)

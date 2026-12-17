@@ -10,8 +10,15 @@ count. Cosmic rays, persistence and moving objects drop out too. Within star_rad
 brighter than STAR_G, halo, spike and ghost detections pass that test, so there a source needs
 STAR_FRAC. On 1042 these cuts keep 99.5% of the Legacy-matched sources (97.5% near stars), and near
 stars they leave as many Roman-only sources as the field density predicts (1.7 times that with
-MIN_FRAC alone). The catalogues split large galaxies into knots; a source within FRAGMENT half-light
-radii of a brighter one is dropped, since a knot's model would mask its parent's trace as neighbour light.
+MIN_FRAC alone).
+
+Where fewer than MIN_DET tied frames cover a source, as in 1014's single F158 exposure, one detection at
+S/N >= SINGLE_SNR is enough, since the ramp fit has already removed most cosmic rays. Near bright stars
+such a detection is kept only if it is a Gaia star: on 1014, single detections there are 1.8 times as
+dense as elsewhere and twice as often extended.
+
+The catalogues split large galaxies into knots; a source within FRAGMENT half-light radii of a brighter
+one is dropped, since a knot's model would mask its parent's trace as neighbour light.
 
 Fluxes are aperture totals (the 0.4 arcsec aperture over its encircled-energy fraction) for point-like
 detections and Kron fluxes for extended ones; the catalogues' PSF fluxes run 15-40% low against
@@ -48,6 +55,7 @@ MIN_AFFINE = 20
 LINK = (0.3, 1.0)  # arcsec; least and greatest grouping radius
 MIN_DET = 2
 MIN_FRAC = 0.5
+SINGLE_SNR = 10.0
 STAR_G = 16.0
 STAR_FRAC = 0.8
 FRAGMENT = 1.5  # half-light radii of a brighter source within which a fainter one is part of it
@@ -257,9 +265,11 @@ def group(x, y, snr, r50, link=LINK) -> np.ndarray:
     return label
 
 
-def merge(det: pd.DataFrame, fr: pd.DataFrame, min_det: int = MIN_DET, min_frac: float = MIN_FRAC) -> pd.DataFrame:
+def merge(det: pd.DataFrame, fr: pd.DataFrame, min_det: int = MIN_DET, min_frac: float = MIN_FRAC,
+          single_snr: float = SINGLE_SNR) -> pd.DataFrame:
     """One row per source: ra, dec, mag_<band> (AB), r50, extended, n_det, n_exp and det_frac (its best band's
-    detections over the tied frames covering it), for sources with min_det detections and det_frac >= min_frac."""
+    detections over the tied frames covering it), for sources with det_frac >= min_frac and min_det detections,
+    or, where fewer than min_det tied frames cover them, one detection at S/N >= single_snr."""
     ra0, dec0 = float(np.median(det.ra)), float(np.median(det.dec))
     x, y = tangent(det.ra.values, det.dec.values, ra0, dec0)
     snr = (det.flux / det.flux_err).values
@@ -268,11 +278,13 @@ def merge(det: pd.DataFrame, fr: pd.DataFrame, min_det: int = MIN_DET, min_frac:
     g = d.groupby("src")
     src = pd.DataFrame(dict(x=g.x.median(), y=g.y.median(), r50=g.r50.median(), extended=g.extended.mean() > 0.5,
                             n_det=g.size(), n_exp=g.exposure.nunique(), snr=g.snr.max()))
-    src = src[src.n_det >= min_det]
+    src = src[(src.n_det >= min_det) | (src.snr >= single_snr)]
     src["ra"], src["dec"] = untangent(src.x.values, src.y.values, ra0, dec0)
+    cov = coverage(src.ra, src.dec, fr[fr.why == ""]).set_index(src.index)
+    src = src[(src.n_det >= min_det) | (cov.sum(axis=1) < min_det)]
     d = d[d.src.isin(src.index)]
     n = d.pivot_table(index="src", columns="band", values="flux", aggfunc="size", fill_value=0).reindex(src.index)
-    cov = coverage(src.ra, src.dec, fr[fr.why == ""]).set_index(src.index).reindex(columns=n.columns)
+    cov = cov.loc[src.index].reindex(columns=n.columns)
     with np.errstate(divide="ignore", invalid="ignore"):
         src["det_frac"] = (n / cov.where(cov > 0)).max(axis=1)
     flux = d.pivot_table(index="src", columns="band", values="flux", aggfunc="median").reindex(src.index)
@@ -361,7 +373,8 @@ def sources(det: pd.DataFrame, fr: pd.DataFrame, gaia: pd.DataFrame, mag_max: fl
     i, j = match(src.ra.values, src.dec.values, gaia.ra.values, gaia.dec.values, 0.3)
     src["gaia_id"] = np.int64(-1)
     src.loc[i, "gaia_id"] = gaia.id.values[j].astype(np.int64)
-    src = src[~near_bright_star(src, gaia) | (src.det_frac >= STAR_FRAC) | (src.gaia_id >= 0)].reset_index(drop=True)
+    repeated = (src.det_frac >= STAR_FRAC) & (src.n_det >= MIN_DET)
+    src = src[~near_bright_star(src, gaia) | repeated | (src.gaia_id >= 0)].reset_index(drop=True)
     src["type"] = np.where(src.extended, "EXT", "PSF")
     src["shape_r"] = src.r50
     src["galaxy"] = src.extended.values & (src.gaia_id.values < 0)
