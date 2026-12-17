@@ -9,6 +9,15 @@ edge noise blurs the stacked lines, so absolute (cal >= 1.2) pointings shift onl
 EDGE_SHIFT rows. DESI lines then land within ~2 nm on both kinds of frame (1022, 1042). A cal
 1.0.x frame with no well-measured edge is refused.
 
+A pointing error is shared by an exposure's 18 detectors: on 1042 each exposure's x offset agrees
+across them to 0.2 px, while exposures differ by up to 1 px. A frame with fewer than MIN_STARS
+isolated stars of its own (crowded fields such as 1047 have 6-8) takes its pointing and doubling
+test from the stars of every frame of its exposure that `run` extracts or finds on disk: x from a
+plane in field coordinates when the stars spread over several detectors (so a roll error shifts each
+detector by its own amount), the edges as medians. With 1042's frames thinned to 6-8 stars, the
+pooled x offsets match each frame's own full plane to 0.18 px rms and the red edge to 2.1 rows,
+against 0.23 px and 3.2 rows from the frame's own 6-8 stars.
+
 Contamination: zeroth orders of sources brighter than ZMAG_MASK are masked (they are compact
 blobs near the red end of GDPS's zeroth-order streak, too uneven to model), more widely for
 brighter sources. Every source's first order is painted from its own smoothed extraction, capped
@@ -34,9 +43,11 @@ import pandas as pd
 from scipy.special import erf
 
 from .. import gdps
+from ..calib import ELEMENTS
 from ..cutout import Cutout
-from ..geometry import DOUBLED, doubling, fit_geometry, star_traces
+from ..geometry import DOUBLED, _plane, doubling, fit_geometry, star_traces
 from ..mast import parse_polygon
+from .catalog import exposure_key
 from .imaging import PIVOT
 
 LAM = np.linspace(0.96, 1.97, 203)  # um, where GDPS traces are evaluated
@@ -54,10 +65,13 @@ NPASS = 3
 SMOOTH_ROWS = 41
 SIDE = (3, 11)  # side bands from w + SIDE[0] to w + SIDE[1] px
 MIN_ROWS = 30
-MIN_STARS = 10  # Gaia traces on the x plane needed to trust the pointing
+MIN_STARS = 10  # Gaia traces on the x plane needed to trust the pointing, a frame's own or its exposure's
 EDGE_STARS = 8  # stars on an edge plane used to shift the rows
 EDGE_RMS = 4.0  # rows; edge planes scattered more than this are blends, not pointing
 EDGE_SHIFT = 3.0  # rows of edge offset beyond which an absolute pointing is shifted
+POINTING = ("doubled star traces", "only ", "cal < 1.2 pointing")  # refusals the exposure's stars can settle
+PX_DEG = 3600 / PIX  # pixels per degree of field angle
+PLANE_SPREAD = 0.06  # deg; pooled stars spread more than this both ways fit an x plane (one detector: 0.036)
 
 log = logging.getLogger(__name__)
 
@@ -84,19 +98,73 @@ def wavelength_edge(summary: dict, absolute: bool = False) -> str | None:
 
 
 def star_planes(cut: Cutout, prior, gaia: pd.DataFrame):
-    """Measured-minus-GDPS planes from the frame's Gaia stars (None when none fit), and the doubling test."""
+    """Measured-minus-GDPS planes from the frame's Gaia stars (None when none fit), the doubling test, and the
+    stars an exposure pools: `res`, the field position (deg) and dx, blue and red offsets of the stars the
+    planes use (NaN edges where the trace length is implausible), and `second`, each uncrowded star's
+    doubling ratio."""
     x, y = cut.world_to_pix(gaia.ra.values, gaia.dec.values)
     ny, nx = cut.sci.shape
     ok = (x > -50) & (x < nx + 50) & (y > -50) & (y < ny + 50)
     try:
         t = star_traces(cut, x[ok], y[ok], "GRISM", gaia.mag.values[ok], prior=prior)
     except ValueError:
-        return None, dict(n=0, second=np.nan)
-    dbl = doubling(cut, t, "GRISM")
+        return None, dict(n=0, second=np.nan), no_stars()
+    dbl = doubling(cut, t, "GRISM", per_star=True)
+    el = ELEMENTS["GRISM"]
+    s = t[(t.isolation < el.isolation[1]) & ~t.crowded]
+    good_len = (s.length.between(*el.length) | s.length.isna()).values
+    p = prior.pointing
+    i = np.flatnonzero(ok)[s["index"].values]
+    xf, yf = gdps.sky_to_field(gaia.ra.values[i], gaia.dec.values[i], p.ra, p.dec, p.pa, p.k)
+    res = np.c_[xf, yf, s.dx - s.prior_dx, np.where(good_len, s.blue - s.prior_blue, np.nan),
+                np.where(good_len, s.red - s.prior_red, np.nan)]
+    stars = dict(res=res.astype(np.float32).reshape(-1, 5), second=dbl.pop("seconds").astype(np.float32))
     try:
-        return fit_geometry(t, "GRISM", cut.detector, prior=prior), dbl
+        return fit_geometry(t, "GRISM", cut.detector, prior=prior), dbl, stars
     except ValueError:
-        return None, dbl
+        return None, dbl, stars
+
+
+def no_stars() -> dict:
+    return dict(res=np.zeros((0, 5), np.float32), second=np.zeros(0, np.float32))
+
+
+def field_xy(xf, yf):
+    """Field angles (deg) as pixels about the field centre, in plane()'s convention."""
+    return np.asarray(xf) * PX_DEG + 2044.5, np.asarray(yf) * PX_DEG + 2044.5
+
+
+def _median(v):
+    """Median, robust rms and count of the finite values."""
+    v = v[np.isfinite(v)]
+    if not len(v):
+        return np.nan, np.nan, 0
+    med = float(np.median(v))
+    return med, 1.4826 * float(np.median(np.abs(v - med))), len(v)
+
+
+def pooled_pointing(parts) -> dict:
+    """An exposure's pointing from its frames' stars (star_planes' third value), laid out like a frame summary:
+    the dx plane in field coordinates (`field_plane`, for plane() on field_xy; `offset` at the field centre),
+    constant blue and red offsets, and the doubling ratio."""
+    parts = list(parts)
+    res = np.concatenate([p["res"] for p in parts]).astype(float) if parts else no_stars()["res"]
+    sec = np.concatenate([p["second"] for p in parts]) if parts else no_stars()["second"]
+    ok = np.isfinite(res[:, 2])
+    spread = min(np.std(res[ok, 0]), np.std(res[ok, 1])) if ok.any() else 0.0
+    if spread > PLANE_SPREAD:
+        c, rms, n = _plane(*field_xy(res[ok, 0], res[ok, 1]), res[ok, 2])
+    else:
+        off, rms, n = _median(res[ok, 2])
+        c = np.array([off if n else 0.0, 0.0, 0.0])
+    out = dict(dx=dict(n=n, rms=round(rms, 4) if np.isfinite(rms) else None, offset=round(float(c[0]), 4),
+                       field_plane=[round(float(v), 7) for v in c]))
+    for k, v in zip(("blue", "red"), res[:, 3:].T):
+        off, rms, n = _median(v)
+        out[k] = dict(n=n, rms=round(rms, 4) if np.isfinite(rms) else None, offset=round(off, 4))
+    sec = sec[np.isfinite(sec)]
+    out["doubling"] = dict(n=len(sec), second=float(np.median(sec)) if len(sec) else np.nan)
+    return out
 
 
 def plane(c, xabs, yabs):
@@ -279,24 +347,29 @@ def box_sum(img, s: Source):
     return out
 
 
-def _empty(obs: str, detector: str, refused: str, summary=None) -> dict:
+def _empty(obs: str, detector: str, refused: str, summary=None, stars=None, own: int = 0) -> dict:
     f32 = np.zeros(0, np.float32)
+    stars = stars or no_stars()
     return dict(table=pd.DataFrame(columns=["id", "obs_id", "detector", "x", "y", "half", "row0", "nrow", "dx_res",
                                             "dy_res", "z0_x", "z0_y"]).to_records(index=False),
                 counts=f32, var=f32, zeroth=np.zeros(0, np.uint8), overlap=f32, lam=LAM,
                 ty=np.zeros((0, len(LAM)), np.float32), tx=np.zeros((0, len(LAM)), np.float32),
                 summary=np.array(repr(summary or {})), refused=np.array(refused), obs_id=np.array(obs),
-                detector=np.array(detector))
+                detector=np.array(detector), star_res=stars["res"], star_second=stars["second"],
+                own_stars=np.array(own))
 
 
 def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: np.ndarray,
-                  reject_doubled: bool = True, model_out: Path | None = None) -> dict:
+                  reject_doubled: bool = True, model_out: Path | None = None, pooled: dict | None = None,
+                  planes=None) -> dict:
     """Arrays for frames/<obs_id>.npz: per-row counts and variance of every source whose trace is on the frame.
 
     catalog needs id, ra, dec, shape_r (arcsec) and AB magnitudes in any of mag_z, mag_w1 and Roman's mag_fNNN;
     gaia needs ra, dec, mag (G).
     `overlap` is the neighbour model in the box over the source's own; `zeroth` flags rows whose
     box or side bands lost pixels to a zeroth-order mask; `refused` says why a frame was skipped.
+    pooled (pooled_pointing) places a frame with fewer than MIN_STARS stars of its own; `own_stars`,
+    `star_res` and `star_second` are what its exposure pools. planes: star_planes' result, if already measured.
     """
     obs = str(cut.meta["OBS_ID"])
     if cut.element != "GRISM":
@@ -307,25 +380,35 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     ny, nx = d.shape
     sca = int(cut.detector[3:])
     prior = gdps.trace_prior(cut)
-    geo, dbl = star_planes(cut, prior, near_polygon(gaia, poly))
-    cx = geo.coef["dx"] if geo is not None else np.zeros(3)
-    summary = dict(geo.summary() if geo is not None else {}, doubling=dbl, wavelength_from="gdps")
+    geo, dbl, stars = planes or star_planes(cut, prior, near_polygon(gaia, poly))
+    own = geo.n.get("dx", 0) if geo is not None else 0
+    use_pooled = pooled is not None and own < MIN_STARS
+    if use_pooled:
+        coef = {k: np.array([pooled[k]["offset"], 0.0, 0.0]) for k in ("blue", "red")}
+        summary = dict(pooled, wavelength_from="gdps", pointing_from=f"exposure ({own} own stars)")
+        dbl, nstar, where = pooled["doubling"], pooled["dx"]["n"], " in the exposure"
+    else:
+        coef = geo.coef if geo is not None else {}
+        summary = dict(geo.summary() if geo is not None else {}, doubling=dbl, wavelength_from="gdps")
+        nstar, where = own, ""
     edge = wavelength_edge(summary, prior.pointing.absolute)
+
+    def refuse(why):
+        return _empty(obs, cut.detector, why, summary, stars, own)
+
     if reject_doubled and dbl.get("second", np.nan) > DOUBLED:
-        return _empty(obs, cut.detector, f"doubled star traces (second image {dbl['second']:.2f} of peak)", summary)
-    nstar = geo.n.get("dx", 0) if geo is not None else 0
+        return refuse(f"doubled star traces{where} (second image {dbl['second']:.2f} of peak)")
     if nstar < MIN_STARS:
-        return _empty(obs, cut.detector, f"only {nstar} star traces to check the pointing", summary)
+        return refuse(f"only {nstar} star traces{where} to check the pointing")
     if not prior.pointing.absolute and edge is None:
-        return _empty(obs, cut.detector, "cal < 1.2 pointing and no well-measured star edge to place the wavelengths",
-                      summary)
+        return refuse(f"cal < 1.2 pointing and no well-measured star edge{where} to place the wavelengths")
 
     near = near_polygon(catalog, poly)
     xw, yw = cut.world_to_pix(near.ra.values, near.dec.values)
     on = (xw > -150) & (xw < nx + 150) & (yw > -1000) & (yw < ny + 1000)
     near, xw, yw = near[on].reset_index(drop=True), xw[on], yw[on]
     if near.empty:
-        return _empty(obs, cut.detector, "no catalogued sources", summary)
+        return refuse("no catalogued sources")
 
     p = prior.pointing
     xf, yf = gdps.sky_to_field(near.ra.values, near.dec.values, p.ra, p.dec, p.pa, p.k)
@@ -333,8 +416,12 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     tx, ty = om.trace(xf, yf, sca, LAM)
     zx, zy = om.trace(xf, yf, sca, [LAM_BLUE, 1.45, LAM_RED], order="0")
     xabs, yabs = xw + cut.x0, yw + cut.y0
-    ddx = plane(cx, xabs, yabs)
-    ddy = plane(geo.coef[edge], xabs, yabs) if edge else np.zeros(len(xw))
+    if use_pooled:
+        ddx = plane(np.array(pooled["dx"]["field_plane"]), *field_xy(xf, yf))
+        summary["dx"] = dict(pooled["dx"], offset=round(float(np.median(ddx)), 4))  # at this frame
+    else:
+        ddx = plane(coef.get("dx", np.zeros(3)), xabs, yabs)
+    ddy = plane(coef[edge], xabs, yabs) if edge else np.zeros(len(xw))
     if edge:
         summary["wavelength_from"] = f"gdps + {edge} edges"
     tx, ty = tx - 1 + ddx[:, None], ty - 1 + ddy[:, None]
@@ -365,7 +452,7 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
             continue
         srcs[i] = Source(rows, xr, half[i], sigma[i], nx)
     if not srcs:
-        return _empty(obs, cut.detector, "no traces on the frame", summary)
+        return refuse("no traces on the frame")
 
     sens = Sensitivity(cut.detector)
     S_phot = {i: sens.counts_per_row(nodes, mags[i], s.rows, ty[i]) for i, s in srcs.items()}
@@ -404,7 +491,8 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     return dict(table=pd.DataFrame(recs).to_records(index=False), counts=np.concatenate(C), var=np.concatenate(V),
                 zeroth=np.concatenate(Z), overlap=np.concatenate(K), lam=LAM, ty=ty[keep].astype(np.float32),
                 tx=tx[keep].astype(np.float32), summary=np.array(repr(summary)), refused=np.array(""),
-                obs_id=np.array(obs), detector=np.array(cut.detector))
+                obs_id=np.array(obs), detector=np.array(cut.detector), star_res=stars["res"],
+                star_second=stars["second"], own_stars=np.array(own))
 
 
 def read_frame(obs_id: str, exp: pd.DataFrame, fits_dir: Path | None = None) -> Cutout:
@@ -424,34 +512,66 @@ def run(field: Path, obs_ids=None, fits_dir: Path | None = None, overwrite: bool
         reject_doubled: bool = True, keep_going: bool = False) -> list[str]:
     """Extract the given frames (default: all in exposures.csv) into field/frames; returns the obs_ids written.
 
+    Frames go exposure by exposure. One refused by the pointing checks with fewer than MIN_STARS stars of its
+    own waits for the rest of its exposure, then is extracted again with the pointing pooled over the
+    exposure's frames, those already on disk included.
     keep_going: a frame that fails is written as refused ("error: ...") and the rest carry on.
     """
     field = Path(field)
     exp = pd.read_csv(field / "exposures.csv")
     catalog = pd.read_csv(field / "catalog.csv")
     gaia = pd.read_csv(field / "gaia.csv")
+    regions = exp.set_index("obs_id").s_region
     out = field / "frames"
     out.mkdir(exist_ok=True)
     done = []
-    for obs in obs_ids or exp.obs_id.tolist():
-        path = out / f"{obs}.npz"
-        if path.exists() and not overwrite:
-            continue
-        poly = parse_polygon(exp.set_index("obs_id").loc[obs, "s_region"])
+
+    def extract(obs, pooled=None, planes=None):
+        """The frame's arrays and its star planes, kept so a second pass need not measure the stars again."""
         try:
             cut = read_frame(obs, exp, fits_dir)
+            poly = parse_polygon(regions[obs])
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                res = extract_frame(cut, catalog, gaia, poly, reject_doubled=reject_doubled)
+                planes = planes or star_planes(cut, gdps.trace_prior(cut), near_polygon(gaia, poly))
+                return extract_frame(cut, catalog, gaia, poly, reject_doubled=reject_doubled, pooled=pooled,
+                                     planes=planes), planes
         except Exception as ex:
             if not keep_going:
                 raise
             log.exception("%s failed", obs)
-            res = _empty(obs, obs.split("_")[2].upper(), f"error: {type(ex).__name__}: {ex}")
+            return _empty(obs, obs.split("_")[2].upper(), f"error: {type(ex).__name__}: {ex}"), None
+
+    def save(obs, res):
+        path = out / f"{obs}.npz"
         tmp = path.with_name(path.stem + ".part.npz")
         np.savez_compressed(tmp, **res)
         tmp.rename(path)
-        n = len(res["table"])
-        log.info("%s: %s", obs, res["refused"].item() or f"{n} sources")
+        log.info("%s: %s", obs, res["refused"].item() or f"{len(res['table'])} sources")
         done.append(obs)
+
+    groups: dict[str, list[str]] = {}
+    for obs in obs_ids or exp.obs_id.tolist():
+        if overwrite or not (out / f"{obs}.npz").exists():
+            groups.setdefault(exposure_key(obs), []).append(obs)
+    for key, group in groups.items():
+        parts, held = [], {}
+        for obs in group:
+            res, planes = extract(obs)
+            parts.append(dict(res=res["star_res"], second=res["star_second"]))
+            if res["refused"].item().startswith(POINTING) and int(res["own_stars"]) < MIN_STARS:
+                held[obs] = planes
+            else:
+                save(obs, res)
+        if not held:
+            continue
+        for f in sorted(out.glob(f"{key}_*.npz")):
+            if f.stem not in group and not f.stem.endswith(".part"):
+                with np.load(f, allow_pickle=True) as z:
+                    if "star_res" in z.files:
+                        parts.append(dict(res=z["star_res"], second=z["star_second"]))
+        pooled = pooled_pointing(parts)
+        log.info("%s: %d frames retried with the %d stars of the exposure", key, len(held), pooled["dx"]["n"])
+        for obs, planes in held.items():
+            save(obs, extract(obs, pooled, planes)[0])
     return done

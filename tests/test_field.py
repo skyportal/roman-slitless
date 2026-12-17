@@ -296,3 +296,57 @@ def test_knots_of_a_large_galaxy_are_fragments_but_neighbours_and_stars_are_not(
     src = pd.DataFrame(dict(ra=268.0 + dx / 3600 / c, dec=64.8, mag_grism=[16.0, 21.0, 21.0, 18.0, 22.0],
                             shape_r=[2.0, 0.3, 0.3, 0.0, 1.0], gaia_id=[-1, -1, -1, 5, -1]))
     assert imaging.fragments(src).tolist() == [False, True, False, False, True]
+
+
+def test_pooled_pointing_fits_x_across_the_field_and_takes_edge_medians():
+    rng = np.random.default_rng(3)
+    xf, yf = rng.uniform(-0.4, 0.4, 60), rng.uniform(-0.2, 0.2, 60)
+    dx = 0.5 + 2.0 * yf  # a roll: x shifts by up to 0.4 px across the field
+    dx[0] = 30.0  # a blend
+    red = np.r_[np.full(59, 5.0), 40.0]
+    res = np.c_[xf, yf, dx, np.full(60, -2.0), red].astype(np.float32)
+    second = np.r_[np.full(40, 0.1), np.full(20, 0.9)].astype(np.float32)
+    p = extract.pooled_pointing([dict(res=res[:30], second=second[:30]), dict(res=res[30:], second=second[30:])])
+    at = extract.plane(np.array(p["dx"]["field_plane"]), *extract.field_xy([0.0, 0.0], [-0.2, 0.2]))
+    assert p["dx"]["n"] == 59 and at == pytest.approx([0.1, 0.9], abs=1e-3)
+    assert p["red"]["n"] == 60 and p["red"]["offset"] == pytest.approx(5.0) and p["blue"]["offset"] == -2.0
+    assert p["doubling"]["second"] == pytest.approx(0.1)
+    assert extract.pooled_pointing([])["dx"]["n"] == 0
+
+
+def test_run_places_frames_short_of_stars_from_their_exposure(tmp_path, monkeypatch):
+    obs = [f"r0104701001001001001_0001_wfi{d:02d}_grism" for d in (1, 2, 3)] + ["r0104701001001001001_0002_wfi01_grism"]
+    pd.DataFrame(dict(obs_id=obs, s_region=_square(80.4, -69.4))).to_csv(tmp_path / "exposures.csv", index=False)
+    pd.DataFrame(dict(id=[1], ra=[80.4], dec=[-69.4])).to_csv(tmp_path / "catalog.csv", index=False)
+    pd.DataFrame(dict(ra=[80.4], dec=[-69.4], mag=[15.0])).to_csv(tmp_path / "gaia.csv", index=False)
+    own = dict(zip(obs, [12, 4, 7, 3]))
+    calls, measured = [], []
+
+    def planes(cut, prior, gaia):
+        measured.append(cut)
+        n = own[cut]
+        res = np.tile(np.float32([0.1, 0.0, 1.5, -2.0, 4.0]), (n, 1))  # one spot: a constant x offset
+        return None, {}, dict(res=res, second=np.full(n, 0.1, np.float32))
+
+    def fake(cut, catalog, gaia, poly, reject_doubled=True, pooled=None, planes=None):
+        calls.append((cut, pooled))
+        n = own[cut]
+        total = n if pooled is None or n >= extract.MIN_STARS else pooled["dx"]["n"]
+        where = "" if pooled is None else " in the exposure"
+        why = f"only {total} star traces{where} to check the pointing" if total < extract.MIN_STARS else ""
+        return extract._empty(cut, "WFI01", why, stars=planes[2], own=n)
+
+    monkeypatch.setattr(extract, "read_frame", lambda o, exp, fits_dir=None: o)
+    monkeypatch.setattr(extract.gdps, "trace_prior", lambda cut: None)
+    monkeypatch.setattr(extract, "star_planes", planes)
+    monkeypatch.setattr(extract, "extract_frame", fake)
+    extract.run(tmp_path)
+    second = {o: p for o, p in calls if p is not None}
+    # the 4- and 7-star frames take the 23 stars of their exposure; the lone 3-star exposure stays refused
+    assert sorted(second) == sorted(obs[1:]) and sorted(measured) == sorted(obs)
+    assert second[obs[1]]["dx"]["n"] == 23 and second[obs[1]]["dx"]["offset"] == pytest.approx(1.5)
+    refused = {o: str(np.load(tmp_path / "frames" / f"{o}.npz")["refused"]) for o in obs}
+    assert refused[obs[1]] == "" and refused[obs[3]] == "only 3 star traces in the exposure to check the pointing"
+    calls.clear()
+    extract.run(tmp_path, [obs[2]], overwrite=True)  # its siblings' stars come from their files
+    assert calls[-1][1]["dx"]["n"] == 23
