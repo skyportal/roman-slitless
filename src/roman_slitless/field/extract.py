@@ -1,8 +1,13 @@
 """Box extraction of every catalogued source's first-order trace on one grism frame, placed with GDPS.
 
-GDPS predicts each source's first- and zeroth-order traces from the pointing; a plane fitted to
-Gaia stars' measured-minus-GDPS x offsets corrects x. Rows keep GDPS's own wavelength scale,
-which DESI lines confirm to ~0.5 nm (the stars' edge rows trace throughput, not wavelength).
+GDPS predicts each source's first- and zeroth-order traces from the pointing; planes fitted to
+Gaia stars' measured-minus-GDPS offsets correct them. x shifts by the stars' x plane. Rows shift
+by the red-edge plane when it is well measured (the blue-edge plane otherwise): cal 1.0.x
+pointings put traces 11-28 rows off, and some cal 1.2 exposures (1088) 4-18 rows, varying from
+exposure to exposure. Well-pointed frames measure 0 +- 2 rows, and shifting those by their
+edge noise blurs the stacked lines, so absolute (cal >= 1.2) pointings shift only beyond
+EDGE_SHIFT rows. DESI lines then land within ~2 nm on both kinds of frame (1022, 1042). A cal
+1.0.x frame with no well-measured edge is refused.
 
 Contamination: zeroth orders of sources brighter than ZMAG_MASK are masked (they are compact
 blobs near the red end of GDPS's zeroth-order streak, too uneven to model), more widely for
@@ -47,6 +52,10 @@ NPASS = 3
 SMOOTH_ROWS = 41
 SIDE = (3, 11)  # side bands from w + SIDE[0] to w + SIDE[1] px
 MIN_ROWS = 30
+MIN_STARS = 10  # Gaia traces on the x plane needed to trust the pointing
+EDGE_STARS = 8  # stars on an edge plane used to shift the rows
+EDGE_RMS = 4.0  # rows; edge planes scattered more than this are blends, not pointing
+EDGE_SHIFT = 3.0  # rows of edge offset beyond which an absolute pointing is shifted
 
 log = logging.getLogger(__name__)
 
@@ -60,21 +69,32 @@ def near_polygon(cat: pd.DataFrame, poly: np.ndarray, margin: float = 0.02) -> p
     return cat[keep].reset_index(drop=True)
 
 
-def x_plane(cut: Cutout, prior, gaia: pd.DataFrame):
-    """Measured-minus-GDPS x offset plane from the frame's Gaia stars (zeros when none fit), and the doubling test."""
+def wavelength_edge(summary: dict, absolute: bool = False) -> str | None:
+    """The star edge whose offset plane shifts the rows: red if well measured, else blue, else None.
+
+    For an absolute pointing, None also when that edge is within EDGE_SHIFT rows of GDPS.
+    """
+    for k in ("red", "blue"):
+        e = summary.get(k) or {}
+        if e.get("n", 0) >= EDGE_STARS and (e.get("rms") or np.inf) <= EDGE_RMS:
+            return None if absolute and abs(e.get("offset", 0.0)) <= EDGE_SHIFT else k
+    return None
+
+
+def star_planes(cut: Cutout, prior, gaia: pd.DataFrame):
+    """Measured-minus-GDPS planes from the frame's Gaia stars (None when none fit), and the doubling test."""
     x, y = cut.world_to_pix(gaia.ra.values, gaia.dec.values)
     ny, nx = cut.sci.shape
     ok = (x > -50) & (x < nx + 50) & (y > -50) & (y < ny + 50)
     try:
         t = star_traces(cut, x[ok], y[ok], "GRISM", gaia.mag.values[ok], prior=prior)
     except ValueError:
-        return np.zeros(3), {}, dict(n=0, second=np.nan)
+        return None, dict(n=0, second=np.nan)
     dbl = doubling(cut, t, "GRISM")
     try:
-        g = fit_geometry(t, "GRISM", cut.detector, prior=prior)
+        return fit_geometry(t, "GRISM", cut.detector, prior=prior), dbl
     except ValueError:
-        return np.zeros(3), {}, dbl
-    return g.coef["dx"], g.summary(), dbl
+        return None, dbl
 
 
 def plane(c, xabs, yabs):
@@ -247,7 +267,7 @@ def box_sum(img, s: Source):
 def _empty(obs: str, detector: str, refused: str, summary=None) -> dict:
     f32 = np.zeros(0, np.float32)
     return dict(table=pd.DataFrame(columns=["id", "obs_id", "detector", "x", "y", "half", "row0", "nrow", "dx_res",
-                                            "z0_x", "z0_y"]).to_records(index=False),
+                                            "dy_res", "z0_x", "z0_y"]).to_records(index=False),
                 counts=f32, var=f32, zeroth=np.zeros(0, np.uint8), overlap=f32, lam=LAM,
                 ty=np.zeros((0, len(LAM)), np.float32), tx=np.zeros((0, len(LAM)), np.float32),
                 summary=np.array(repr(summary or {})), refused=np.array(refused), obs_id=np.array(obs),
@@ -271,10 +291,18 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     ny, nx = d.shape
     sca = int(cut.detector[3:])
     prior = gdps.trace_prior(cut)
-    cx, summary, dbl = x_plane(cut, prior, near_polygon(gaia, poly))
-    summary = dict(summary, doubling=dbl)
+    geo, dbl = star_planes(cut, prior, near_polygon(gaia, poly))
+    cx = geo.coef["dx"] if geo is not None else np.zeros(3)
+    summary = dict(geo.summary() if geo is not None else {}, doubling=dbl, wavelength_from="gdps")
+    edge = wavelength_edge(summary, prior.pointing.absolute)
     if reject_doubled and dbl.get("second", np.nan) > DOUBLED:
         return _empty(obs, cut.detector, f"doubled star traces (second image {dbl['second']:.2f} of peak)", summary)
+    nstar = geo.n.get("dx", 0) if geo is not None else 0
+    if nstar < MIN_STARS:
+        return _empty(obs, cut.detector, f"only {nstar} star traces to check the pointing", summary)
+    if not prior.pointing.absolute and edge is None:
+        return _empty(obs, cut.detector, "cal < 1.2 pointing and no well-measured star edge to place the wavelengths",
+                      summary)
 
     near = near_polygon(catalog, poly)
     xw, yw = cut.world_to_pix(near.ra.values, near.dec.values)
@@ -288,9 +316,13 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     om = gdps.optical_model("GRISM")
     tx, ty = om.trace(xf, yf, sca, LAM)
     zx, zy = om.trace(xf, yf, sca, [LAM_BLUE, 1.45, LAM_RED], order="0")
-    ddx = plane(cx, xw, yw)
-    tx, ty = tx - 1 + ddx[:, None], ty - 1
-    zx, zy = zx - 1 + ddx[:, None], zy - 1
+    xabs, yabs = xw + cut.x0, yw + cut.y0
+    ddx = plane(cx, xabs, yabs)
+    ddy = plane(geo.coef[edge], xabs, yabs) if edge else np.zeros(len(xw))
+    if edge:
+        summary["wavelength_from"] = f"gdps + {edge} edges"
+    tx, ty = tx - 1 + ddx[:, None], ty - 1 + ddy[:, None]
+    zx, zy = zx - 1 + ddx[:, None], zy - 1 + ddy[:, None]
     mag_z, mag_w1 = near.mag_z.values.astype(float), near.mag_w1.values.astype(float)
     r_px = np.nan_to_num(near.shape_r.values.astype(float)) / PIX
     sigma = np.hypot(0.9, 0.6 * r_px)
@@ -343,7 +375,8 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
             rr = s.rows[s.inb][:, None]
             fl[s.inb] = (zmask[rr, s.cols[s.inb]].any(1) | zmask[rr, s.scol[s.inb]].any(1)).astype(np.uint8)
         recs.append(dict(id=int(near.id.iat[i]), obs_id=obs, detector=cut.detector, x=xw[i], y=yw[i], half=s.w,
-                         row0=int(s.rows[0]), nrow=len(s.rows), dx_res=ddx[i], z0_x=zx[i, 1], z0_y=zy[i, 1]))
+                         row0=int(s.rows[0]), nrow=len(s.rows), dx_res=ddx[i], dy_res=ddy[i], z0_x=zx[i, 1],
+                         z0_y=zy[i, 1]))
         C.append(counts[i].astype(np.float32))
         V.append(var[i].astype(np.float32))
         Z.append(fl)

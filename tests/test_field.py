@@ -125,3 +125,16 @@ def test_write_dag(tmp_path, capsys):
     assert "tars/frames_ex0000.tar,tars/frames_ex0001.tar" in sub
     assert "roman-slitless:latest" in (tmp_path / "extract.sub").read_text()
     assert (tmp_path / "run.sh").stat().st_mode & 0o100
+
+
+def test_wavelength_edge_prefers_a_well_measured_red_plane():
+    from roman_slitless.field.extract import wavelength_edge
+
+    good, blended = dict(n=30, rms=1.5, offset=-16.0), dict(n=30, rms=9.0, offset=-7.0)
+    assert wavelength_edge(dict(red=good, blue=good)) == "red"
+    assert wavelength_edge(dict(red=blended, blue=good)) == "blue"
+    assert wavelength_edge(dict(red=dict(n=4, rms=1.0), blue=good)) == "blue"
+    assert wavelength_edge(dict(red=blended, blue=blended)) is None
+    assert wavelength_edge(dict(red=dict(n=30, rms=None))) is None
+    assert wavelength_edge(dict(red=good, blue=good), absolute=True) == "red"
+    assert wavelength_edge(dict(red=dict(n=30, rms=1.5, offset=-1.0), blue=good), absolute=True) is None

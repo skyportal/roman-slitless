@@ -28,9 +28,12 @@ log = logging.getLogger(__name__)
 
 
 def exposures(program: str, element: str = "GRISM") -> pd.DataFrame:
-    """Every public L2 detector frame of a program in one element, sorted by obs_id."""
+    """Every public L2 detector frame of a program in one element, sorted by obs_id.
+
+    Frames are matched on the obs_id prefix (r0PPPP), because some carry no proposal_id in CAOM.
+    """
     q = ("SELECT obs_id, t_min, t_exptime, s_ra, s_dec, s_region FROM dbo.ObsPointing WHERE obs_collection='ROMAN' "
-         f"AND calib_level=2 AND proposal_id='{int(program)}' AND filters='{element.upper()}'")
+         f"AND calib_level=2 AND obs_id LIKE 'r{int(program):05d}%' AND filters='{element.upper()}'")
     return tap(q).sort_values("obs_id").reset_index(drop=True)
 
 
@@ -39,8 +42,12 @@ def exposure_key(obs_id: str) -> str:
     return obs_id.rsplit("_", 2)[0]
 
 
+# Data Lab errors worth waiting out: a full connection pool and a database that is briefly unreachable.
+TRANSIENT = ("too many clients", "JDBC Connection", "connection refused", "timeout")
+
+
 def datalab(query: str, tries: int = 8) -> pd.DataFrame:
-    """ADQL on NOIRLab Data Lab, POSTed (long ID lists overflow a GET), retried while it is busy."""
+    """ADQL on NOIRLab Data Lab, POSTed (long ID lists overflow a GET), retried while it is busy or down."""
     for k in range(tries):
         try:
             r = requests.post(DATALAB, data=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query),
@@ -54,8 +61,9 @@ def datalab(query: str, tries: int = 8) -> pd.DataFrame:
             continue
         if not r.text.lstrip().startswith("<"):
             return pd.read_csv(io.StringIO(r.text))
-        if "too many clients" not in r.text or k == tries - 1:
+        if not any(t.lower() in r.text.lower() for t in TRANSIENT) or k == tries - 1:
             raise catalogs.CatalogError(f"Data Lab returned no table: {r.text[:300]}")
+        log.warning("Data Lab is busy or down; retrying")
         time.sleep(20 * (k + 1))
     raise catalogs.CatalogError("Data Lab did not answer")
 

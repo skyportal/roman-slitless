@@ -82,12 +82,13 @@ def _field(a):
                            reject_doubled=not a.keep_doubled, keep_going=a.keep_going)
         print(f"{len(done)} frames extracted")
     elif a.step == "combine":
-        print(f"{combine.run(Path(a.field), a.row_shift)} sources combined")
+        print(f"{combine.run(Path(a.field), a.row_shift, a.max_gb)} sources combined")
     elif a.step == "lines":
         n, m = lines.run(Path(a.field), null=a.null)
         print(f"{n} sources, {m} line candidates" + (" (negated spectra)" if a.null else ""))
     elif a.step == "dag":
-        d = dag.write_dag(Path(a.field), per_job=a.per_job, max_jobs=a.max_jobs, image=a.image)
+        d = dag.write_dag(Path(a.field), per_job=a.per_job, max_jobs=a.max_jobs, image=a.image, memory=a.memory,
+                          reduce_memory=a.reduce_memory)
         print(f"{d}: submit from {d.parent} with condor_submit_dag {d.name}")
 
 
@@ -157,6 +158,7 @@ def main(argv=None):
     f = fs.add_parser("combine", help="spectra.npz: per-source f_lambda combined over frames")
     f.add_argument("field")
     f.add_argument("--row-shift", type=float, default=0.55, help="rows to shift GDPS y(lambda) by")
+    f.add_argument("--max-gb", type=float, default=4.0, help="per-frame spectra held in memory at once")
     f = fs.add_parser("lines", help="lines.csv and objects.csv: line candidates and redshifts")
     f.add_argument("field")
     f.add_argument("--null", action="store_true", help="search the negated spectra (false-positive counts)")
@@ -165,6 +167,8 @@ def main(argv=None):
     f.add_argument("--per-job", type=int, default=1, help="exposures per extraction job")
     f.add_argument("--max-jobs", type=int, default=100, help="extraction jobs reading MAST at once")
     f.add_argument("--image", default="/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest")
+    f.add_argument("--memory", default="4GB", help="per extraction job; crowded Galactic fields need about 10GB")
+    f.add_argument("--reduce-memory", default="8GB", help="for the reduce job, which combines in 4 GB chunks")
     s.set_defaults(func=_field)
 
     a = p.parse_args(argv)
