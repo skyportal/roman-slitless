@@ -18,16 +18,19 @@ detector by its own amount), the edges as medians. With 1042's frames thinned to
 pooled x offsets match each frame's own full plane to 0.18 px rms and the red edge to 2.1 rows,
 against 0.23 px and 3.2 rows from the frame's own 6-8 stars.
 
-Contamination: zeroth orders of sources brighter than ZMAG_MASK are masked (they are compact
-blobs near the red end of GDPS's zeroth-order streak, too uneven to model), more widely for
-brighter sources. Every source's first order is painted from its own smoothed extraction, capped
-at PHOT_CAP times what its photometry predicts (photometry alone where saturation empties the
-extraction), and each source is re-extracted after subtracting the other sources' models,
-NPASS - 1 times. Pixels are masked where that model exceeds CONTAM_SIGMA times the pixel error,
-or where the frame, median-smoothed over 31 rows along the dispersion, is brighter than BRIGHT_T
-and the source's own model explains less than half of it (bright-star halos, uncatalogued
-sources). Rows whose two side bands disagree by more than SIDE_SIGMA are dropped. Each row's sum
-is corrected for missing pixels by the source profile. Box half-width follows the source size.
+Contamination: zeroth orders of sources brighter than ZMAG_MASK are masked (they are compact blobs
+near the red end of GDPS's zeroth-order streak, too uneven to model), more widely for brighter
+sources. Every source's first order is painted from its own smoothed extraction, capped at PHOT_CAP
+times what its photometry predicts (photometry alone where saturation empties the extraction), and
+each source is re-extracted after subtracting the other sources' models, NPASS - 1 times. Pixels are
+masked where that model exceeds CONTAM_SIGMA times the pixel error, or where the frame, median-
+smoothed over 31 rows along the dispersion, exceeds the neighbours' models by more than BRIGHT_T and
+the source's own model explains less than half of that (bright-star halos, uncatalogued sources).
+Counting the neighbours' models keeps a bright galaxy's modelled light from masking its neighbours:
+on 1042 that gives 1.3% more spectra than a cut on the raw frame, 110 more objects with a line at
+S/N >= 7 against 18 more in the negated spectra, and 7 more redshifts that DESI confirms. Rows whose
+two side bands disagree by more than SIDE_SIGMA are dropped. Each row's sum is corrected for missing
+pixels by the source profile. Box half-width follows the source size.
 
 Without the masks, the same line search on negated spectra finds as many lines as on the real ones.
 
@@ -40,7 +43,8 @@ CROWDED["contam_sigma"] times the pixel error, and runs more passes. On a 400-co
 densest 1047 frame (5,679 sources) that gives 1,755 spectra against 22, with 159 objects with a line
 at S/N >= 7 against 34 in the negated spectra. Loosening the mask with the default model gives 79
 against 76. The residual of the subtracted frame stays near 5 sigma per pixel either way: the traces
-of stars below the catalogue limit set the floor.
+of stars below the catalogue limit set the floor. So the bright cut there ignores the neighbours'
+models, which on that strip would add 13 objects against 30 in the negated spectra.
 """
 
 from __future__ import annotations
@@ -68,7 +72,8 @@ BAND_NM = {"mag_z": 920.0, "mag_w1": 3400.0, **{f"mag_{b.lower()}": v for b, v i
 ZEROTH_PAD = (2, 8)  # x, y margins (px) about a predicted zeroth-order streak, grown for sources brighter than z = 20
 PHOT_CAP = 4.0
 CROWDED_OVERLAP = 30.0  # median neighbour-over-own model light in a box beyond which a frame is crowded
-CROWDED = dict(phot_cap=1.0, contam_sigma=10.0, npass=5)  # PHOT_CAP, CONTAM_SIGMA and NPASS on crowded frames
+# PHOT_CAP, CONTAM_SIGMA and NPASS on crowded frames, whose bright cut ignores the neighbours' models
+CROWDED = dict(phot_cap=1.0, contam_sigma=10.0, npass=5, net_bright=False)
 BRIGHT_T = 0.04  # DN/s per pixel, about 3.5 sigma of a 31-row median
 SIDE_SIGMA = 5.0
 CONTAM_SIGMA = 2.0
@@ -245,11 +250,13 @@ def smooth_counts(c, box_frac):
     return np.clip(t, 0, None)
 
 
-def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: float = CONTAM_SIGMA):
+def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: float = CONTAM_SIGMA,
+                net_bright: bool = True):
     """Box counts and variance per row; with a model M and this source's S, masks pixels its neighbours dominate.
 
-    bright: the frame median-smoothed along the dispersion; pixels above BRIGHT_T that the source's
-    own model does not explain are masked too.
+    bright: the frame median-smoothed along the dispersion; pixels where it exceeds the neighbours'
+    models (with net_bright; else zero) by more than BRIGHT_T, and the source's own model explains less
+    than half of that, are masked too.
     """
     n = len(s.rows)
     c = np.full(n, np.nan)
@@ -268,6 +275,8 @@ def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: f
         sd = np.where(os_ > contam_sigma * np.sqrt(eside), np.nan, sd) - S[b][:, None] * s.pside[b]
         if bright is not None:
             bb, bs = bright[rr, s.cols[b]], bright[rr, s.scol[b]]
+            if net_bright:  # light the neighbours' models already explain is theirs, not a halo
+                bb, bs = bb - ob, bs - os_
             box = np.where((bb > BRIGHT_T) & (S[b][:, None] * s.pbox[b] < 0.5 * bb), np.nan, box)
             sd = np.where((bs > BRIGHT_T) & (S[b][:, None] * s.pside[b] < 0.5 * bs), np.nan, sd)
     good_pix = np.isfinite(box)
@@ -483,7 +492,7 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     counts, var = {}, {}
     for i, s in srcs.items():
         counts[i], var[i] = box_extract(d, e2, s)
-    cap, contam, npass, crowd = PHOT_CAP, CONTAM_SIGMA, NPASS, None
+    cap, contam, npass, net, crowd = PHOT_CAP, CONTAM_SIGMA, NPASS, True, None
     k = 0
     while k < npass - 1:
         S = {i: model_counts(counts[i], s.box_frac, S_phot[i], cap) for i, s in srcs.items()}
@@ -494,12 +503,12 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
             crowd = crowding(M, srcs, S)
             summary.update(crowding=round(crowd, 2), crowded=crowd > CROWDED_OVERLAP)
             if crowd > CROWDED_OVERLAP:
-                cap, contam, npass = CROWDED["phot_cap"], CROWDED["contam_sigma"], CROWDED["npass"]
+                cap, contam, npass, net = (CROWDED[c] for c in ("phot_cap", "contam_sigma", "npass", "net_bright"))
                 continue
         R = d - M
         for i, s in srcs.items():
             paint(R, s, S[i])  # this source's own first order back in
-            counts[i], var[i] = box_extract(R, e2, s, M, S[i], bright, contam)
+            counts[i], var[i] = box_extract(R, e2, s, M, S[i], bright, contam, net)
             paint(R, s, S[i], -1.0)
         k += 1
 

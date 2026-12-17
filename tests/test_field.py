@@ -67,6 +67,26 @@ def test_neighbour_model_recovers_blended_trace():
 
 
 
+
+def test_bright_cut_masks_only_light_no_neighbour_model_explains():
+    ny, nx, rows = 400, 120, np.arange(50, 350)
+    src = extract.Source(rows, np.full(len(rows), 60.0), 4, 1.2, nx)
+    own = np.full(len(rows), 0.05)
+    halo = np.full((ny, nx), 0.06)  # above BRIGHT_T, below CONTAM_SIGMA x the pixel error
+    img = halo.copy()
+    extract.paint(img, src, own)
+    e2 = np.full((ny, nx), 0.05 ** 2)
+    M_own = np.zeros((ny, nx))
+    extract.paint(M_own, src, own)
+    M_halo = M_own + halo  # a neighbour's model that explains the halo
+
+    explained, _ = extract.box_extract(img, e2, src, M_halo, own, halo)
+    unexplained, _ = extract.box_extract(img, e2, src, M_own, own, halo)
+    raw, _ = extract.box_extract(img, e2, src, M_halo, own, halo, net_bright=False)
+    assert np.isfinite(explained).all()
+    assert np.isnan(unexplained).all() and np.isnan(raw).all()
+
+
 def test_crowding_is_the_median_neighbour_light_over_a_source_own():
     nx, rows = 160, np.arange(50, 350)
 
