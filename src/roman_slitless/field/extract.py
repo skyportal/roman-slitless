@@ -12,8 +12,8 @@ EDGE_SHIFT rows. DESI lines then land within ~2 nm on both kinds of frame (1022,
 Contamination: zeroth orders of sources brighter than ZMAG_MASK are masked (they are compact
 blobs near the red end of GDPS's zeroth-order streak, too uneven to model), more widely for
 brighter sources. Every source's first order is painted from its own smoothed extraction, capped
-at PHOT_CAP times what its z/W1 photometry predicts (photometry alone where saturation empties
-the extraction), and each source is re-extracted after subtracting the other sources' models,
+at PHOT_CAP times what its photometry predicts (photometry alone where saturation empties the
+extraction), and each source is re-extracted after subtracting the other sources' models,
 NPASS - 1 times. Pixels are masked where that model exceeds CONTAM_SIGMA times the pixel error,
 or where the frame, median-smoothed over 31 rows along the dispersion, is brighter than BRIGHT_T
 and the source's own model explains less than half of it (bright-star halos, uncatalogued
@@ -37,10 +37,12 @@ from .. import gdps
 from ..cutout import Cutout
 from ..geometry import DOUBLED, doubling, fit_geometry, star_traces
 from ..mast import parse_polygon
+from .imaging import PIVOT
 
 LAM = np.linspace(0.96, 1.97, 203)  # um, where GDPS traces are evaluated
 LAM_BLUE, LAM_RED = 1.0000, 1.9177  # um, span of the zeroth-order model
-ZMAG_MASK = 23.5  # sources whose zeroth orders are masked
+ZMAG_MASK = 23.5  # z (AB) of sources whose zeroth orders are masked
+BAND_NM = {"mag_z": 920.0, "mag_w1": 3400.0, **{f"mag_{b.lower()}": v for b, v in PIVOT.items()}}
 ZEROTH_PAD = (2, 8)  # x, y margins (px) about a predicted zeroth-order streak, grown for sources brighter than z = 20
 PHOT_CAP = 4.0
 BRIGHT_T = 0.04  # DN/s per pixel, about 3.5 sigma of a 31-row median
@@ -227,6 +229,20 @@ def smoothed_excess(d):
     return median_filter(x, size=(31, 1)).astype(np.float32)
 
 
+def photometry(cat: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """(wavelengths in nm, AB magnitudes per source) of the catalogue's bands: any of Legacy z and W1 and Roman's."""
+    cols = sorted((c for c in BAND_NM if c in cat.columns), key=BAND_NM.get)
+    return np.array([BAND_NM[c] for c in cols]), cat[cols].to_numpy(float).reshape(len(cat), len(cols))
+
+
+def sed_mag(lam_nm, nodes, mags):
+    """AB magnitude at lam_nm, linear in log wavelength between a source's bands and flat beyond them; NaN if none."""
+    ok = np.isfinite(mags)
+    if not ok.any():
+        return np.full(np.shape(lam_nm), np.nan)
+    return np.interp(np.log(lam_nm), np.log(nodes[ok]), mags[ok])
+
+
 class Sensitivity:
     """Counts per row a source's photometry predicts, from the GDPS in-flight sensitivity."""
 
@@ -234,13 +250,12 @@ class Sensitivity:
         self.wl, self.s = gdps.absflux(detector)
         self.step = np.gradient(self.wl)
 
-    def counts_per_row(self, mag_z, mag_w1, rows, ty):
-        """AB magnitude interpolated in log wavelength between z (0.92 um) and W1 (3.4 um)."""
+    def counts_per_row(self, nodes, mags, rows, ty):
+        """From AB magnitudes `mags` at wavelengths `nodes` (nm), interpolated as in sed_mag."""
         lam = np.interp(rows, ty, LAM * 1000.0, left=np.nan, right=np.nan)
-        if not np.isfinite(mag_z):
+        if not np.isfinite(mags).any():
             return np.zeros(len(rows))
-        w1 = mag_w1 if np.isfinite(mag_w1) else mag_z
-        m = mag_z + (w1 - mag_z) * np.log(lam / 920.0) / np.log(3400.0 / 920.0)
+        m = sed_mag(lam, nodes, mags)
         flam = 10 ** (-0.4 * (m + 48.6)) * 2.998e17 / lam ** 2 * 1e-3  # erg/s/cm2/nm -> W m^-2 nm^-1
         dl = np.abs(np.gradient(lam))
         c = flam * np.interp(lam, self.wl, self.s, left=0, right=0) * dl / np.interp(lam, self.wl, self.step)
@@ -278,7 +293,8 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
                   reject_doubled: bool = True, model_out: Path | None = None) -> dict:
     """Arrays for frames/<obs_id>.npz: per-row counts and variance of every source whose trace is on the frame.
 
-    catalog needs id, ra, dec, mag_z, mag_w1 (AB) and shape_r (arcsec); gaia needs ra, dec, mag (G).
+    catalog needs id, ra, dec, shape_r (arcsec) and AB magnitudes in any of mag_z, mag_w1 and Roman's mag_fNNN;
+    gaia needs ra, dec, mag (G).
     `overlap` is the neighbour model in the box over the source's own; `zeroth` flags rows whose
     box or side bands lost pixels to a zeroth-order mask; `refused` says why a frame was skipped.
     """
@@ -323,7 +339,8 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
         summary["wavelength_from"] = f"gdps + {edge} edges"
     tx, ty = tx - 1 + ddx[:, None], ty - 1 + ddy[:, None]
     zx, zy = zx - 1 + ddx[:, None], zy - 1 + ddy[:, None]
-    mag_z, mag_w1 = near.mag_z.values.astype(float), near.mag_w1.values.astype(float)
+    nodes, mags = photometry(near)
+    mag_z = np.array([sed_mag(920.0, nodes, m) for m in mags])  # z itself for Legacy sources
     r_px = np.nan_to_num(near.shape_r.values.astype(float)) / PIX
     sigma = np.hypot(0.9, 0.6 * r_px)
     half = np.clip(np.rint(2.5 + r_px), 3, 10).astype(int)
@@ -351,7 +368,7 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
         return _empty(obs, cut.detector, "no traces on the frame", summary)
 
     sens = Sensitivity(cut.detector)
-    S_phot = {i: sens.counts_per_row(mag_z[i], mag_w1[i], s.rows, ty[i]) for i, s in srcs.items()}
+    S_phot = {i: sens.counts_per_row(nodes, mags[i], s.rows, ty[i]) for i, s in srcs.items()}
     counts, var = {}, {}
     for i, s in srcs.items():
         counts[i], var[i] = box_extract(d, e2, s)

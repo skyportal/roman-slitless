@@ -1,8 +1,12 @@
-"""Exposures and source catalogues for a field: MAST CAOM, Legacy DR10 (+ photo-z), Gaia DR3 and DESI DR1.
+"""Exposures and source catalogues for a field: MAST CAOM, Legacy DR10 (+ photo-z), Roman imaging, Gaia DR3, DESI DR1.
 
 Catalogues are read in 0.25 deg cells that touch any detector footprint (plus a margin, so that
 sources just off a detector, whose traces can fall on it, are modelled too). `in_footprint` marks
 the sources inside a detector.
+
+The source list comes from Legacy DR10 ("legacy"), from the program's own Roman imaging ("roman",
+see imaging.py; Legacy contributes only photo-z, matched by position), or from both ("both":
+Legacy sources gain Roman magnitudes, and Roman sources Legacy lacks are added).
 """
 
 from __future__ import annotations
@@ -15,14 +19,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
+from scipy.spatial import cKDTree
 
 from .. import catalogs
 from ..mast import parse_polygon, tap
+from . import imaging
 
 DATALAB = "https://datalab.noirlab.edu/tap/sync"
 CELL = 0.25  # deg
 MARGIN = 0.035  # deg; about the longest first-order trace
 ID_CHUNK = 1500
+SOURCES = ("legacy", "roman", "both")
+LEGACY_MATCH = 0.5  # arcsec
+PHOTZ = ["z_phot_median", "z_phot_l68", "z_phot_u68", "z_spec"]
 
 log = logging.getLogger(__name__)
 
@@ -179,9 +188,81 @@ def gaia_stars(boxes, gmax: float = 20.5) -> pd.DataFrame:
     return pd.concat(parts).drop_duplicates("id").reset_index(drop=True)
 
 
+def within(boxes, ra, dec) -> np.ndarray:
+    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+    out = np.zeros(len(ra), bool)
+    for c in boxes:
+        out |= (ra >= c[0]) & (ra <= c[1]) & (dec >= c[2]) & (dec <= c[3])
+    return out
+
+
+def roman_sources(program: str, boxes, gaia: pd.DataFrame, out: Path, mag_max: float) -> pd.DataFrame:
+    """Sources in the cells from the program's own imaging catalogues.
+
+    The Gaia-tied detections are kept in out/roman_detections.parquet, and out/imaging.csv lists each
+    frame with its shift onto Gaia; both are reused when present.
+    """
+    cache, frames_csv = out / "roman_detections.parquet", out / "imaging.csv"
+    if cache.exists() and frames_csv.exists():
+        log.info("reusing %s", cache)
+        det, fr = pd.read_parquet(cache), pd.read_csv(frames_csv).fillna({"why": ""})
+    else:
+        fr = imaging.frames(program, boxes)
+        if fr.empty:
+            raise ValueError(f"MAST has no public L2 imaging for program {program}; use the Legacy catalogue")
+        log.info("%d imaging frames in %s", len(fr), ", ".join(sorted(fr.filters.unique())))
+        det, fr = imaging.fetch(fr, gaia)
+        if det.empty:
+            raise ValueError(f"no imaging catalogue of program {program} could be tied to Gaia")
+        det.to_parquet(cache, index=False)
+        fr.to_csv(frames_csv, index=False)
+    src = imaging.sources(det, fr, gaia, mag_max)
+    return src[within(boxes, src.ra, src.dec)].reset_index(drop=True)
+
+
+def with_photoz(src: pd.DataFrame, ls: pd.DataFrame) -> pd.DataFrame:
+    """Roman sources with the ls_id (-1 if none) and photo-z of their Legacy counterpart. A counterpart Legacy
+    calls a galaxy makes the source one: z - W1 finds compact galaxies that Roman sees as point sources."""
+    i, j = imaging.match(src.ra.values, src.dec.values, ls.ra.values, ls.dec.values, LEGACY_MATCH)
+    src = src.assign(ls_id=np.int64(-1), **{c: np.nan for c in PHOTZ})
+    src.loc[i, "ls_id"] = ls.ls_id.values[j].astype(np.int64)
+    src.loc[i, PHOTZ] = ls[PHOTZ].values[j]
+    src.loc[i, "galaxy"] = src.galaxy.values[i] | ls.galaxy.values[j].astype(bool)
+    return src
+
+
+def legacy_plus_roman(ls: pd.DataFrame, src: pd.DataFrame) -> pd.DataFrame:
+    """Legacy sources with Roman magnitudes where matched, plus Roman sources that are neither matched nor
+    within imaging.FRAGMENT half-light radii (at least LEGACY_MATCH) of a Legacy source."""
+    i, j = imaging.match(ls.ra.values, ls.dec.values, src.ra.values, src.dec.values, LEGACY_MATCH)
+    mags = imaging.bands(src) + ["mag_grism"]
+    cat = ls.assign(**{c: np.nan for c in mags}, gaia_id=np.int64(-1), n_det=0, origin="legacy")
+    cat.loc[i, mags] = src[mags].values[j]
+    cat.loc[i, ["gaia_id", "n_det"]] = src[["gaia_id", "n_det"]].values[j]
+    cat.loc[i, "origin"] = "both"
+    rest = src.drop(index=j)
+    ra0, dec0 = float(np.median(ls.ra)), float(np.median(ls.dec))
+    lx, ly = imaging.tangent(ls.ra.values, ls.dec.values, ra0, dec0)
+    rx, ry = imaging.tangent(rest.ra.values, rest.dec.values, ra0, dec0)
+    reach = np.maximum(imaging.FRAGMENT * np.nan_to_num(ls.shape_r.values), LEGACY_MATCH)
+    tree = cKDTree(np.c_[rx, ry])
+    part = np.zeros(len(rest), bool)
+    for k in np.where(reach > LEGACY_MATCH)[0]:
+        part[tree.query_ball_point((lx[k], ly[k]), reach[k])] = True
+    d, _ = cKDTree(np.c_[lx, ly]).query(np.c_[rx, ry], distance_upper_bound=LEGACY_MATCH)
+    add = rest[~part & ~np.isfinite(d)].assign(ls_id=np.int64(-1), origin="roman", **{c: np.nan for c in PHOTZ})
+    return pd.concat([cat, add[[c for c in add.columns if c in cat.columns]]], ignore_index=True)
+
+
 def build(program: str, out: Path, element: str = "GRISM", mag_max: float = 24.5, with_desi: bool = True,
-          exp: pd.DataFrame | None = None) -> dict:
-    """Write exposures.csv, catalog.csv, gaia.csv (and desi.csv) for a program into `out`."""
+          exp: pd.DataFrame | None = None, sources: str = "legacy", roman_mag_max: float = 25.5) -> dict:
+    """Write exposures.csv, catalog.csv, gaia.csv (and desi.csv) for a program into `out`.
+
+    sources: "legacy", "roman" or "both" (module docstring). mag_max limits Legacy z, roman_mag_max
+    the Roman magnitude at 1.4 um (mag_grism).
+    """
+    if sources not in SOURCES:
+        raise ValueError(f"sources must be one of {SOURCES}, not {sources!r}")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     exp = exposures(program, element) if exp is None else exp
@@ -190,15 +271,22 @@ def build(program: str, out: Path, element: str = "GRISM", mag_max: float = 24.5
     exp.to_csv(out / "exposures.csv", index=False)
     boxes = cells(exp)
     log.info("%d frames, %d catalogue cells", len(exp), len(boxes))
-    cat = legacy(boxes, mag_max)
-    cat.insert(0, "id", cat.ls_id.astype("int64"))
-    cat["galaxy"] = galaxy(cat)
-    cat["in_footprint"] = in_footprint(exp, cat.ra, cat.dec)
-    cat.to_csv(out / "catalog.csv", index=False)
     g = gaia_stars(boxes)
     g.to_csv(out / "gaia.csv", index=False)
+    ls = legacy(boxes, mag_max)
+    ls.insert(0, "id", ls.ls_id.astype("int64"))
+    ls["galaxy"] = galaxy(ls)
+    if sources == "legacy":
+        cat = ls
+    else:
+        src = roman_sources(program, boxes, g, out, roman_mag_max)
+        cat = with_photoz(src, ls).assign(origin="roman") if sources == "roman" else legacy_plus_roman(ls, src)
+    cat["in_footprint"] = in_footprint(exp, cat.ra, cat.dec)
+    cat.to_csv(out / "catalog.csv", index=False)
     n = dict(frames=len(exp), exposures=exp.obs_id.map(exposure_key).nunique(), sources=len(cat),
              in_footprint=int(cat.in_footprint.sum()), gaia=len(g))
+    if sources != "legacy":
+        n["roman_only"] = int((cat.origin == "roman").sum() if sources == "both" else (cat.ls_id < 0).sum())
     if with_desi:
         d = desi(boxes)
         d = d[in_footprint(exp, d.ra, d.dec)]

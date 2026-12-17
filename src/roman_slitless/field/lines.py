@@ -148,13 +148,15 @@ def find_all(spectra: dict, catalog: pd.DataFrame, sign: float = 1.0) -> tuple[p
         f, e = sign * spectra["flux"][i].astype(float), spectra["err"][i].astype(float)
         cover = np.isfinite(f)
         peaks, _ = find_lines(grid, f, e, sigma)
-        rec = dict(id=sid, ra=meta.ra, dec=meta.dec, type=meta.type, mag_z=meta.mag_z, galaxy=meta.get("galaxy"),
-                   in_footprint=meta.get("in_footprint"), shape_r=meta.shape_r, z_phot=meta.z_phot_median,
-                   z_phot_l68=meta.z_phot_l68, z_phot_u68=meta.z_phot_u68, sigma_nm=sigma,
+        rec = dict(id=sid, ra=meta.ra, dec=meta.dec, type=meta.type, mag_z=meta.get("mag_z", np.nan),
+                   galaxy=meta.get("galaxy"), in_footprint=meta.get("in_footprint"), shape_r=meta.shape_r,
+                   z_phot=meta.z_phot_median, z_phot_l68=meta.z_phot_l68, z_phot_u68=meta.z_phot_u68, sigma_nm=sigma,
                    lam_min=grid[cover].min() if cover.any() else np.nan,
                    lam_max=grid[cover].max() if cover.any() else np.nan, cover_nm=int(cover.sum()),
                    nexp_med=float(np.median(spectra["nexp"][i][cover])) if cover.any() else 0.0,
                    frames=str(spectra["frames"][i]), n_lines=len(peaks))
+        if "mag_grism" in cat.columns:
+            rec["mag_grism"] = meta.mag_grism
         for p in peaks:
             j = p["i"]
             w = slice(max(j - int(2 * sigma) - 1, 0), j + int(2 * sigma) + 2)

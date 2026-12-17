@@ -141,6 +141,7 @@ the spectra for emission lines:
 
 ```bash
 uv run roman-slitless field init 1042 fields/1042      # exposures.csv, catalog.csv, gaia.csv, desi.csv
+uv run roman-slitless field init 1042 fields/1042 --catalog roman   # sources from 1042's own imaging instead
 uv run roman-slitless field extract fields/1042         # frames/<obs_id>.npz, one per detector frame
 uv run roman-slitless field combine fields/1042         # spectra.npz
 uv run roman-slitless field lines fields/1042           # lines.csv, objects.csv
@@ -148,9 +149,13 @@ uv run roman-slitless field lines fields/1042 --null    # the same on negated sp
 uv run roman-slitless field dag fields/1042             # field.dag for the OSPool
 ```
 
-- **Catalogue.** Legacy DR10 sources with z < 24.5, read in 0.25° cells that touch any frame. They carry DR10 photo-z, or DR9's where DR10 has none. Gaia DR3 stars fix each frame's x offset; DESI DR1 redshifts are for checks.
+- **Catalogue.** Read in 0.25° cells that touch any frame. Gaia DR3 stars fix each frame's x offset; DESI DR1 redshifts are for checks. `--catalog` picks the sources:
+  - `legacy` (default): Legacy DR10 sources with z < 24.5 (`--mag-max`). They carry DR10 photo-z, or DR9's where DR10 has none.
+  - `roman`: the program's own L2 imaging catalogues (`<obs_id>_cat.parquet` at MAST), each tied to Gaia, then merged over exposures and filters. A source must be detected in half the frames that cover it in its best band, and in 80% within 20″ × 10^(−0.2(G−12)) of a Gaia star brighter than G = 16, unless it is that star. Magnitudes are medians of aperture totals (point-like) or Kron fluxes (extended) per band, cut at `--roman-mag-max` (25.5 AB at 1.4 µm). Size is the PSF-subtracted half-light radius. A source within 1.5 half-light radii of a brighter one is taken as a knot of it and dropped. Where Legacy covers the field, its photo-z are matched by position (0.5″), and a source Legacy calls a galaxy (by z − W1) is one here too; elsewhere single lines have no redshift support. Detections and per-frame Gaia ties are kept in `roman_detections.parquet` and `imaging.csv` and reused on reruns. On 1042 it lists four times as many sources as Legacy inside the Legacy footprint, so extraction costs about six times as much (3.5 min and 1.8 GB per frame).
+  - `both`: the Legacy sources, with Roman magnitudes where matched, plus the Roman sources Legacy lacks (not within 1.5 half-light radii of a Legacy source).
+- **Photometry model.** A source's AB magnitudes in every band it has (z, W1 and the Roman filters) are interpolated in log wavelength and held flat beyond the bluest and reddest.
 - **Traces.** GDPS places every source's first- and zeroth-order traces from the pointing, with x corrected by a plane fitted to the Gaia stars. Rows keep GDPS's own wavelength scale, shifted 0.55 rows (`--row-shift`).
-- **Contamination.** Bright zeroth orders are masked. Every source's first order is modelled from its own extraction, capped at 4× what its z/W1 photometry predicts. Each source is then re-extracted with its neighbours subtracted, and pixels they dominate are masked. Bright-star halos and rows whose side bands disagree are dropped.
+- **Contamination.** Bright zeroth orders are masked. Every source's first order is modelled from its own extraction, capped at 4× what its photometry predicts. Each source is then re-extracted with its neighbours subtracted, and pixels they dominate are masked. Bright-star halos and rows whose side bands disagree are dropped.
 - **Spectra.** f_λ on a 1 nm grid in 10⁻¹⁹ erg s⁻¹ cm⁻² Å⁻¹, from the GDPS in-flight sensitivity (`roman_wfi_grism_absflux_20261214.asdf`). Frames are inverse-variance combined, dropping single-frame outliers when there are three or more frames.
 - **Lines.** A matched filter whose width follows the source size, applied after a 61 nm running-median continuum. The strongest line is tried as Hα, [OIII], [OII], Paβ, [SIII] and HeI. `z_conf` is `multi` when a second line matches, `photz` when a single line agrees with the photo-z, and `none` otherwise.
 - **False positives.** `--null` runs the same search on the negated spectra, so any selection has a false-positive count.
@@ -161,6 +166,7 @@ Checks on program 1042 (4 × 298 s, 72 frames, 0.41 deg²):
 - **Purity.** At S/N ≥ 7, the negated spectra give 21% as many lines as the real ones.
 - **Recovery.** 91% of DESI Hα lines with forced S/N of 7–20 are found. Hα identifications are 85% right.
 - **Depth.** For a compact galaxy (r < 0.35″) with four exposures, the 1σ line flux is 1.5 × 10⁻¹⁷ erg s⁻¹ cm⁻².
+- **Roman catalogue.** Against a Legacy run measured the same way, `--catalog roman` finds 95% of the Legacy sources (86% at z = 24–24.5) and four times as many in all. DESI Hα+[NII] centroids scatter by 0.84 nm against 1.33 nm; the Gaia-tied near-infrared positions account for about half of the difference. It finds 402 Hα emitters at S/N ≥ 7 against 340, and the negated spectra give 17% as many against 11%. Most of the gain is multi-line redshifts of sources Legacy lacks, and the negated spectra match a third of those.
 
 `field dag` writes `field.dag`, `extract.sub`, `reduce.sub` and `run.sh` into the field directory. Submit with `condor_submit_dag field.dag` from there.
 - **Extraction jobs.** One per exposure: 18 detector frames read from MAST one at a time, using about 33 s and 2.5 GB each at 1042's density. At most `--max-jobs` run at once.
@@ -169,7 +175,8 @@ Checks on program 1042 (4 × 298 s, 72 frames, 0.41 deg²):
 
 Limits:
 - **Grism only.** GDPS has no prism model.
-- **Legacy footprint only.** Sources come from Legacy DR10. Fields outside it, and the Galactic plane, need Gaia or Roman imaging catalogues.
+- **Outside Legacy.** `--catalog roman` needs imaging in the same program (1048 has none), and there it has no photo-z.
+- **Large galaxies with `--catalog roman`.** The L2 catalogues split galaxies larger than about 2″ into knots and put their sizes at about half Legacy's, so on 1042 a third of them lose their spectra to neighbour masking. `--catalog both` keeps Legacy's sources there and loses 2%.
 - **Calibration checked on 1042 alone.** The wavelength shift and the flux scale were measured only there, at cal 1.2.
 - **High redshifts.** Single-line redshifts above z ≈ 1.3 have no photo-z support, because DR9 photo-z stops near 1.5.
 

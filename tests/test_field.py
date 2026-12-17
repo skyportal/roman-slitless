@@ -4,7 +4,7 @@ import pytest
 
 from roman_slitless import gdps
 from roman_slitless.cli import main
-from roman_slitless.field import catalog, combine, extract, lines
+from roman_slitless.field import catalog, combine, extract, imaging, lines
 from roman_slitless.mast import contains
 
 
@@ -138,3 +138,132 @@ def test_wavelength_edge_prefers_a_well_measured_red_plane():
     assert wavelength_edge(dict(red=dict(n=30, rms=None))) is None
     assert wavelength_edge(dict(red=good, blue=good), absolute=True) == "red"
     assert wavelength_edge(dict(red=dict(n=30, rms=1.5, offset=-1.0), blue=good), absolute=True) is None
+
+
+def test_sed_with_z_and_w1_alone_is_the_log_wavelength_line():
+    sens = extract.Sensitivity("WFI01")
+    ty = np.linspace(100.0, 1600.0, len(extract.LAM))
+    rows = np.arange(150, 1550)
+    cat = pd.DataFrame(dict(mag_z=[21.0], mag_w1=[20.0], mag_g=[23.0]))
+    nodes, mags = extract.photometry(cat)
+    assert nodes.tolist() == [920.0, 3400.0]
+    lam = np.interp(rows, ty, extract.LAM * 1000)
+    m = 21.0 - np.log(lam / 920.0) / np.log(3400.0 / 920.0)
+    flat = sens.counts_per_row(np.array([920.0]), np.array([21.0]), rows, ty)
+    ok = flat > 0
+    ratio = sens.counts_per_row(nodes, mags[0], rows, ty)[ok] / flat[ok]
+    assert np.allclose(ratio, 10 ** (-0.4 * (m[ok] - 21.0)), rtol=1e-6)
+    assert extract.sed_mag(920.0, nodes, mags[0]) == 21.0
+    assert not sens.counts_per_row(nodes, np.array([np.nan, np.nan]), rows, ty).any()
+
+
+def test_sed_uses_roman_bands_and_stays_flat_beyond_them():
+    cat = pd.DataFrame(dict(mag_f184=[20.0], mag_f062=[22.0], mag_z=[np.nan], mag_w1=[np.nan]))
+    nodes, mags = extract.photometry(cat)
+    assert nodes.tolist() == [620.0, 920.0, 1842.0, 3400.0]
+    assert extract.sed_mag(2500.0, nodes, mags[0]) == 20.0
+    assert extract.sed_mag(500.0, nodes, mags[0]) == 22.0
+    mid = 22.0 - 2.0 * np.log(1000.0 / 620.0) / np.log(1842.0 / 620.0)
+    assert extract.sed_mag(1000.0, nodes, mags[0]) == pytest.approx(mid)
+
+
+def _stars(rng, n, ra0=268.0, dec0=64.8, half=0.06):
+    c = np.cos(np.radians(dec0))
+    return pd.DataFrame(dict(id=np.arange(n), ra=ra0 + rng.uniform(-half, half, n) / c,
+                             dec=dec0 + rng.uniform(-half, half, n), mag=rng.uniform(16, 20, n)))
+
+
+def test_tie_finds_small_and_large_wcs_offsets():
+    rng = np.random.default_rng(4)
+    gaia = _stars(rng, 80)
+    for dra, ddec in ((0.6, -0.9), (-180.0, 60.0)):
+        det = pd.DataFrame(dict(ra=gaia.ra + dra / 3600 / np.cos(np.radians(gaia.dec)) + rng.normal(0, 0.03, 80) / 3600,
+                                dec=gaia.dec + ddec / 3600 + rng.normal(0, 0.03, 80) / 3600, flux=1e4, flux_err=10.0,
+                                extended=False))
+        tied, off = imaging.tie(det, gaia)
+        assert off[2] >= 70
+        sep = np.hypot((tied.ra - gaia.ra) * np.cos(np.radians(gaia.dec)), tied.dec - gaia.dec) * 3600
+        assert np.median(sep) < 0.05
+
+
+def test_merge_keeps_repeated_sources_and_drops_noise():
+    """Two sources seen in most of eight exposures per band survive; noise peaks seen once or twice do not."""
+    rng = np.random.default_rng(5)
+    poly = _square(268.0, 64.8)
+    fr = pd.DataFrame(dict(obs_id=[f"r0104201001001001{k:03d}_0001_wfi01_{b}" for b in ("f146", "f184")
+                                   for k in range(8)], filters=["F146"] * 8 + ["F184"] * 8, s_region=poly, why=""))
+    rows = []
+    truth = {(268.0, 64.8): (1000.0, 0.0), (268.01, 64.81): (200.0, 0.4)}
+    for r in fr.itertuples():
+        for (ra, dec), (flux, r50) in truth.items():
+            if rng.random() < 0.8:
+                rows.append(dict(ra=ra + rng.normal(0, 0.03) / 3600 / 0.43, dec=dec + rng.normal(0, 0.03) / 3600,
+                                 flux=flux * (1.5 if r.filters == "F184" else 1.0) * rng.normal(1, 0.05),
+                                 flux_err=20.0, r50=r50, extended=r50 > 0, band=r.filters,
+                                 exposure=r.obs_id.rsplit("_", 2)[0]))
+        for _ in range(30):  # noise peaks at random places
+            rows.append(dict(ra=268.0 + rng.uniform(-0.05, 0.05) / 0.43, dec=64.8 + rng.uniform(-0.05, 0.05),
+                             flux=60.0, flux_err=20.0, r50=0.2, extended=True, band=r.filters,
+                             exposure=r.obs_id.rsplit("_", 2)[0]))
+    src = imaging.merge(pd.DataFrame(rows), fr)
+    assert len(src) == 2
+    bright = src.loc[src.mag_f146.idxmin()]
+    assert bright.mag_f146 == pytest.approx(imaging.ZP_NJY - 2.5 * np.log10(1000.0), abs=0.05)
+    assert bright.mag_f184 == pytest.approx(bright.mag_f146 - 2.5 * np.log10(1.5), abs=0.05)
+    assert abs(bright.ra - 268.0) * 3600 * 0.43 < 0.05 and abs(bright.dec - 64.8) * 3600 < 0.05
+
+
+def test_roman_ids_are_unique_and_clear_of_legacy():
+    ra, dec = np.array([0.0, 359.99999, 268.0, 268.0]), np.array([-89.9, 10.0, 64.8, 64.8 + 0.02 / 3600])
+    ids = imaging.roman_ids(ra, dec)
+    assert len(set(ids)) == 4 and ids.dtype == np.int64 and ids.min() > 2 ** 62
+
+
+def test_roman_sources_take_legacy_photoz_and_both_adds_what_legacy_lacks():
+    ls = pd.DataFrame(dict(id=[11, 12], ls_id=[11, 12], ra=[268.0, 268.01], dec=[64.8, 64.8], type=["EXP", "PSF"],
+                           mag_z=[19.0, 21.0], mag_w1=[18.5, 21.5], shape_r=[3.0, 0.0], z_phot_median=[0.4, 1.1],
+                           z_phot_l68=[0.3, 1.0], z_phot_u68=[0.5, 1.2], z_spec=[-99.0, -99.0], galaxy=[True, False]))
+    c = np.cos(np.radians(64.8))
+    src = pd.DataFrame(dict(id=[1, 2, 3], ra=[268.0 + 0.1 / 3600 / c, 268.0 + 2.0 / 3600 / c, 268.02],
+                            dec=[64.8, 64.8, 64.8], type=["EXT", "EXT", "PSF"], mag_f146=[18.6, 22.0, 23.0],
+                            mag_grism=[18.6, 22.0, 23.0], shape_r=[2.0, 0.3, 0.0], gaia_id=-1,
+                            galaxy=[False, True, False], n_det=9))
+    r = catalog.with_photoz(src, ls)
+    assert r.ls_id.tolist() == [11, -1, -1] and r.z_phot_median.iloc[0] == 0.4 and np.isnan(r.z_phot_median.iloc[2])
+    assert r.galaxy.tolist() == [True, True, False]  # Legacy's verdict on 1 wins over Roman's point source
+    b = catalog.legacy_plus_roman(ls, src)
+    # source 2 sits inside the Legacy galaxy's 1.5 half-light radii: a fragment, not a new source
+    assert b.id.tolist() == [11, 12, 3]
+    assert b.mag_f146.iloc[0] == 18.6 and np.isnan(b.mag_f146.iloc[1])
+    assert b.origin.tolist() == ["both", "legacy", "roman"] and b.ls_id.iloc[2] == -1
+
+
+def test_field_init_passes_the_catalogue_choice(monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(catalog, "build", lambda program, field, **kw: seen.update(kw) or dict(sources=1))
+    main(["field", "init", "1042", "x", "--catalog", "both", "--roman-mag-max", "25"])
+    assert seen["sources"] == "both" and seen["roman_mag_max"] == 25.0 and seen["mag_max"] == 24.5
+    main(["field", "init", "1042", "x"])
+    assert seen["sources"] == "legacy"
+
+
+def test_flags_drop_dead_and_reference_pixels_only():
+    flags = np.array([0, 1 << 1, 1 << 11, 1 << 5, 1 << 10, np.int32(-2 ** 31), 6], np.int32)
+    assert imaging.usable(flags).tolist() == [True, True, True, False, False, False, True]
+
+
+def test_detections_near_bright_stars_need_a_higher_detection_fraction():
+    gaia = pd.DataFrame(dict(id=[7], ra=[268.0], dec=[64.8], mag=[10.0]))
+    c = np.cos(np.radians(64.8))
+    r = imaging.star_radius(10.0)  # 50 arcsec
+    src = pd.DataFrame(dict(ra=268.0 + np.array([0.5, 1.2, 3.0]) * r / 3600 / c, dec=64.8))
+    assert imaging.near_bright_star(src, gaia).tolist() == [True, False, False]
+    assert not imaging.near_bright_star(src, gaia.assign(mag=17.0)).any()
+
+
+def test_knots_of_a_large_galaxy_are_fragments_but_neighbours_and_stars_are_not():
+    c = np.cos(np.radians(64.8))
+    dx = np.array([0.0, 1.5, 4.0, 1.0, 0.2])  # arcsec east of a 2 arcsec galaxy
+    src = pd.DataFrame(dict(ra=268.0 + dx / 3600 / c, dec=64.8, mag_grism=[16.0, 21.0, 21.0, 18.0, 22.0],
+                            shape_r=[2.0, 0.3, 0.3, 0.0, 1.0], gaia_id=[-1, -1, -1, 5, -1]))
+    assert imaging.fragments(src).tolist() == [False, True, False, False, True]

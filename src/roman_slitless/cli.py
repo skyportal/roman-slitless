@@ -75,7 +75,8 @@ def _field(a):
     from .field import catalog, combine, dag, extract, lines
 
     if a.step == "init":
-        n = catalog.build(a.program, Path(a.field), mag_max=a.mag_max, with_desi=not a.no_desi)
+        n = catalog.build(a.program, Path(a.field), mag_max=a.mag_max, with_desi=not a.no_desi, sources=a.catalog,
+                          roman_mag_max=a.roman_mag_max)
         print(", ".join(f"{k} {v}" for k, v in n.items()))
     elif a.step == "extract":
         done = extract.run(Path(a.field), a.obs_id, Path(a.fits_dir) if a.fits_dir else None, overwrite=a.overwrite,
@@ -143,10 +144,15 @@ def main(argv=None):
 
     s = sub.add_parser("field", help="extract every catalogued source in a program's grism frames")
     fs = s.add_subparsers(dest="step", required=True)
-    f = fs.add_parser("init", help="exposures from MAST, Legacy DR10 + photo-z, Gaia and DESI catalogues")
+    f = fs.add_parser("init", help="exposures from MAST, source catalogue, Gaia and DESI catalogues")
     f.add_argument("program", help="proposal id, e.g. 1042")
     f.add_argument("field", help="field directory")
+    f.add_argument("--catalog", choices=["legacy", "roman", "both"], default="legacy",
+                   help="sources from Legacy DR10, from the program's own Roman imaging catalogues (Legacy photo-z "
+                        "matched where it covers), or Legacy plus the Roman sources it lacks")
     f.add_argument("--mag-max", type=float, default=24.5, help="faintest Legacy z (AB)")
+    f.add_argument("--roman-mag-max", type=float, default=25.5,
+                   help="faintest Roman source, AB at 1.4 um interpolated between its bands")
     f.add_argument("--no-desi", action="store_true")
     f = fs.add_parser("extract", help="frames/<obs_id>.npz for each detector frame")
     f.add_argument("field")
