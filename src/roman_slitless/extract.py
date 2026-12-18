@@ -26,8 +26,8 @@ from .calib import (
     synth_ab,
 )
 from .cutout import Cutout
-from .gdps import wavelength_solution
-from .geometry import Geometry, box_profile, edge_crossings, isolation, trace_line
+from .gdps import MODEL_WAVELENGTHS, wavelength_solution
+from .geometry import PRIOR_ROW_PAD, Geometry, box_profile, edge_crossings, isolation, trace_line
 
 GRID = np.arange(-16, 16.001, 0.1)
 
@@ -284,7 +284,8 @@ def tie_2mass(cut: Cutout, tm: pd.DataFrame, xs, ys, geom: Geometry, table: Absf
     """Synthetic J and H of 2MASS stars' traces against their catalogue magnitudes.
 
     tm: 2MASS rows (j_m, h_m, ph_qual) matching the cutout positions xs, ys. Wavelengths follow
-    the target's: GDPS when `geom` has a prior, else each star's own edges. Falls back to the
+    the target's: the model's when `geom` has a prior and the element takes model wavelengths
+    (`gdps.MODEL_WAVELENGTHS`), else each star's own edges. Falls back to the
     element's typical offsets (DEFAULT_TIE) when no star qualifies.
     """
     el = ELEMENTS[cut.element]
@@ -295,10 +296,14 @@ def tie_2mass(cut: Cutout, tm: pd.DataFrame, xs, ys, geom: Geometry, table: Absf
     for r, x, y in zip(tm.itertuples(), xs, ys):
         if not (np.isfinite(x) and np.isfinite(y)) or r.j_m > jmax or str(r.ph_qual)[:2] not in ("AA", "AB", "BA"):
             continue
-        r0, r1 = max(int(y) + el.rows[0], 0), min(int(y) + el.rows[1], ny)
-        if r1 - r0 < 0.6 * (el.rows[1] - el.rows[0]):
-            continue
         g = geom.at(x + cut.x0, y + cut.y0)
+        w0, w1 = el.rows
+        if geom.prior is not None and np.isfinite(g["blue"] + g["red"]):
+            # Bottom-row prism traces end past el.rows; the planes know where.
+            w0, w1 = min(g["blue"], g["red"]) - PRIOR_ROW_PAD, max(g["blue"], g["red"]) + PRIOR_ROW_PAD
+        r0, r1 = max(int(y + w0), 0), min(int(y + w1), ny)
+        if r1 - r0 < 0.6 * (w1 - w0):
+            continue
         rows = np.arange(r0, r1)
         line = trace_line(d, x + g["dx"], rows, half=6)
         if line is None or not (0 < np.polyval(line, y) < nx):
@@ -307,7 +312,7 @@ def tie_2mass(cut: Cutout, tm: pd.DataFrame, xs, ys, geom: Geometry, table: Absf
         if not iso < el.isolation[1]:
             continue
         prof = box_profile(d, line, rows, el.box)
-        if geom.prior is not None:
+        if geom.prior is not None and el.name in MODEL_WAVELENGTHS:
             sol, src, _ = wavelength_solution(geom, x + cut.x0, y + cut.y0)
         else:
             top, bot = edge_crossings(prof, rows, el)

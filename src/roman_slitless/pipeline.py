@@ -20,7 +20,7 @@ from .extract import (
     solve_rows,
     tie_2mass,
 )
-from .gdps import GDPS_OPTMODEL, trace_prior, wavelength_solution
+from .gdps import GDPS_OPTMODEL, MODEL_WAVELENGTHS, trace_prior, wavelength_solution
 from .geometry import DOUBLED, doubling, edge_crossings, fit_geometry, star_traces
 from .spectrum import FrameSpectrum, combine, default_bins
 
@@ -80,10 +80,10 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
     reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
-    gdps: place grism traces from the exposure pointing with the GDPS optical model, search
-    narrow windows about it (`gdps.trace_prior`) and take wavelengths from its dispersion
-    (`gdps.wavelength_solution`); the prism, and frames where that finds fewer than
-    `MIN_PRIOR_STARS` isolated stars, keep the wide search and edge-based wavelengths.
+    gdps: place traces from the exposure pointing with the SSC optical models and search narrow
+    windows about them (`gdps.trace_prior`); grism wavelengths then come from the model's
+    dispersion (`gdps.wavelength_solution`), prism ones from the edges. Frames where that finds
+    fewer than `MIN_PRIOR_STARS` isolated stars keep the wide search and edge-based wavelengths.
     """
     el = ELEMENTS[cut.element]
     det = cut.detector
@@ -111,7 +111,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     on = rows.frac.between(0, 1)
     snr = np.nansum(rows.counts[on]) / np.sqrt(np.nansum(rows.counts_err[on] ** 2))
     wl_dy = None
-    if prior is not None:
+    if prior is not None and el.name in MODEL_WAVELENGTHS:
         sol, src, wl_dy = wavelength_solution(geom, xabs, yabs)
     else:
         yb = yr = np.nan

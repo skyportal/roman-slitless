@@ -2,21 +2,26 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import roman_slitless.pipeline as pl
 from roman_slitless import gdps
-from roman_slitless.calib import edge_indices, load_absflux
+from roman_slitless.calib import ELEMENTS, edge_indices, load_absflux
 from roman_slitless.cutout import Cutout
+from roman_slitless.extract import tie_2mass
 from roman_slitless.geometry import PRIOR_DX_SEARCH, Geometry, fit_geometry, star_traces
 
-from .synth import TRUTH, X0, Y0, dx_true, prism_frame
+from .synth import TRUTH, X0, Y0, add_trace, dx_true, flat_absflux, prism_frame
 
 FIXTURE = Path(__file__).parent / "data" / "gdps_1014_wfi11_star.fits.gz"
 # Program 1014, r0101401001001011001_0001 (target aperture WFI10_FULL, cal 1.2.0).
 V1 = (14.970596934170898, -70.72949724224281, 208.1052571268304)
 VA = 0.999955064350557
 STAR = (13.682412192679974, -70.20612895662349)  # Gaia DR3 4691714938624747392, on WFI11
+# Program 1089, r0108905039001002001_0001_wfi15_prism (WFI_CEN, cal 1.2.0).
+PRISM_FIXTURE = Path(__file__).parent / "data" / "prism_1089_wfi15_star.fits.gz"
+PRISM_STAR = (138.2554403632694, -70.02350499094449)  # Gaia DR3 5222594302531264256
 
 
 def test_wfi_cen_pointing_matches_upstream():
@@ -105,6 +110,64 @@ def test_gdps_wavelengths_follow_the_model():
     assert gdps.wavelength_solution(geom, xabs, yabs)[1:] == ("gdps, no edge offset", 0.0)
 
 
+def test_prism_model_is_ground_with_inflight_terms():
+    """The prism takes the grism's chip distortion and moves whole first-order traces by TRACE_OFFSET."""
+    m = gdps.optical_model("PRISM")
+    assert m.wl_transform == "log" and m.distortion is gdps.optical_model("GRISM").distortion
+    assert gdps.optical_model("GRISM").offset is None
+    xf, yf = 0.24112211, -0.18959783
+    x1, y1 = m.trace(xf, yf, 15, [0.8, 1.2, 1.8])
+    off, m.offset = m.offset, None
+    try:
+        x0, y0 = m.trace(xf, yf, 15, [0.8, 1.2, 1.8])
+    finally:
+        m.offset = off
+    t = np.array([1.0, xf, yf, xf * xf, xf * yf, yf * yf])
+    assert x1[0] - x0[0] == pytest.approx(np.full(3, t @ off[0]), abs=1e-9)
+    assert y1[0] - y0[0] == pytest.approx(np.full(3, t @ off[1]), abs=1e-9)
+    # Blue at larger y; about 180 rows from 0.8 to 1.8 um.
+    assert y1[0, 0] - y1[0, 2] == pytest.approx(178.25, abs=0.01)
+
+
+def test_prism_model_places_a_1089_star_trace():
+    """The prism model from the pointing lands within 1 px in x and 1.1 rows at the edges of a 1089 trace."""
+    cut = Cutout.from_fits(PRISM_FIXTURE)
+    prior = gdps.trace_prior(cut)
+    assert prior.pointing.absolute
+    x, y = cut.world_to_pix(*PRISM_STAR)
+    t = star_traces(cut, x, y, "PRISM", np.array([15.7]), prior=prior)
+    assert len(t) == 1
+    s = t.iloc[0]
+    assert s.isolation < 0.05 and s.length == pytest.approx(199.9, abs=1.0)
+    assert (s.prior_dx, s.prior_tilt, s.prior_blue, s.prior_red) == pytest.approx((-82.79, 0.0382, 47.65, -150.13),
+                                                                                  abs=0.02)
+    assert (s.dx, s.tilt, s.blue, s.red) == pytest.approx((-82.02, 0.0339, 48.69, -151.22), abs=0.3)
+    assert abs(s.dx - s.prior_dx) < 1.0 and abs(s.blue - s.prior_blue) < 1.5 and abs(s.red - s.prior_red) < 1.5
+    # On this bottom-row detector the red edge lies past the wide search's window.
+    assert s.red < ELEMENTS["PRISM"].rows[0]
+
+
+def test_prism_wavelength_solution_follows_the_model():
+    """Knots every 20 table pixels follow the prism's nonlinear dispersion (2-9 nm per row) to 0.2 nm."""
+    cut = Cutout.from_fits(PRISM_FIXTURE)
+    prior = gdps.trace_prior(cut)
+    x, y = cut.world_to_pix(*PRISM_STAR)
+    xabs, yabs = float(x[0]) + cut.x0, float(y[0]) + cut.y0
+    geom = Geometry("PRISM", "WFI15", coef=dict(dx=[0.0, 0, 0], tilt=[0.0, 0, 0], blue=[0.0, 0, 0], red=[0.0, 0, 0]),
+                    n=dict(dx=5, tilt=5, blue=5, red=5), prior=prior)
+    sol, src, dy = gdps.wavelength_solution(geom, xabs, yabs)
+    assert (src, dy) == ("gdps", 0.0)
+    p = prior.pointing
+    xf, yf = gdps.sky_to_field(*PRISM_STAR, p.ra, p.dec, p.pa, p.k)
+    wl = np.linspace(0.76, 1.79, 104)
+    _, ym = gdps.optical_model("PRISM").trace(xf, yf, 15, wl)
+    got, _ = sol.evaluate(ym[0] - 1.0, load_absflux("PRISM", "WFI15"))
+    assert np.nanmax(np.abs(got - 1000 * wl)) < 0.2
+    nm_per_row = np.abs(np.diff(1000 * wl) / np.diff(ym[0]))
+    assert nm_per_row.min() < 2.5 and nm_per_row.max() > 8.0
+    assert sol.index(sol.y_red) == pytest.approx(edge_indices("PRISM", "WFI15")[1])
+
+
 class ShiftedTruth:
     """The synthetic frame's true geometry, offset as a model with a pointing error would be."""
 
@@ -142,10 +205,43 @@ def test_prior_seeds_star_traces_and_geometry():
     assert geom.summary()["dx"]["offset"] == pytest.approx(-7.0, abs=0.15)
 
 
+class FixedPrior:
+    """A prior that predicts the given trace geometry everywhere."""
+
+    pointing = gdps.Pointing(0.0, 0.0, 0.0, 1.0)
+
+    def __init__(self, **geometry):
+        self.geometry = geometry
+
+    def at(self, xabs, yabs):
+        one = np.ones_like(np.atleast_1d(np.asarray(xabs, float)))
+        return {k: v * one for k, v in self.geometry.items()}
+
+
+def test_tie_reads_the_predicted_rows_of_long_prism_traces():
+    """A 2MASS star whose red end lies 170 rows below it, past the fixed window, keeps its H tie with a prior."""
+    img = np.full((600, 300), 0.5)
+    x, y = 150.0, 380.0
+    truth = dict(dx=float(dx_true(x + X0)), tilt=TRUTH["tilt"], blue=30.0, red=-170.0)
+    add_trace(img, x, y, 50.0, blue=truth["blue"], red=truth["red"])
+    cut = Cutout(img, np.full(img.shape, 0.05), np.zeros(img.shape, np.uint32), X0, Y0, x, y,
+                 dict(OBS_ID="synthetic_prism", FILTER="PRISM", DETECTOR="WFI04"))
+    tm = pd.DataFrame(dict(j_m=[13.0], h_m=[12.5], ph_qual=["AAA"]))
+    n = dict(dx=5, tilt=5, blue=5, red=5)
+    planes = Geometry("PRISM", "WFI04", coef={k: [v, 0.0, 0.0] for k, v in truth.items()}, n=n)
+    with_prior = Geometry("PRISM", "WFI04", coef={k: [0.0, 0.0, 0.0] for k in truth}, n=n, prior=FixedPrior(**truth))
+    table = flat_absflux()
+    _, fixed = tie_2mass(cut, tm, [x], [y], planes, table)
+    _, predicted = tie_2mass(cut, tm, [x], [y], with_prior, table)
+    assert fixed.empty or not np.isfinite(fixed.dH.iloc[0])
+    assert len(predicted) == 1 and np.isfinite(predicted.dJ.iloc[0]) and np.isfinite(predicted.dH.iloc[0])
+
+
 @pytest.mark.parametrize("ox, model", [(7.0, "gdps"), (60.0, "stars")])
 def test_reduce_frame_falls_back_when_the_prior_finds_no_stars(monkeypatch, ox, model):
     """GDPS is the default route; it gives way to the wide search when its window finds no stars."""
     monkeypatch.setattr(pl, "GDPS_OPTMODEL", {"PRISM": "test"})
+    monkeypatch.setattr(pl, "MODEL_WAVELENGTHS", ("PRISM",))
     monkeypatch.setattr(pl, "trace_prior", lambda cut: ShiftedTruth(ox, 0.0))
     cut, stars = prism_frame(sn_amp=1.0)
     m = pl.reduce_frame(cut, stars).meta
@@ -154,3 +250,14 @@ def test_reduce_frame_falls_back_when_the_prior_finds_no_stars(monkeypatch, ox, 
     if model == "gdps":
         assert pl.reduce_frame(cut, stars, gdps=False).meta["trace_model"] == "stars"
     assert m["trace_dx"] == pytest.approx(dx_true(cut.xpix + X0), abs=0.1)
+
+
+def test_prism_keeps_edge_wavelengths_on_the_model_route(monkeypatch):
+    """The prior places prism traces; wavelengths still come from the edges."""
+    monkeypatch.setattr(pl, "trace_prior", lambda cut: ShiftedTruth(7.0, 0.0))
+    cut, stars = prism_frame(sn_amp=1.0)
+    m = pl.reduce_frame(cut, stars).meta
+    assert m["trace_model"] == "gdps"
+    assert not m["wavelength_from"].startswith("gdps") and m["wavelength_dy"] is None
+    assert m["y_blue"] - (cut.ypix + Y0) == pytest.approx(TRUTH["blue"], abs=1.0)
+    assert m["y_red"] - (cut.ypix + Y0) == pytest.approx(TRUTH["red"], abs=1.0)

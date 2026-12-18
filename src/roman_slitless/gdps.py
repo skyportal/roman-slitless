@@ -1,4 +1,4 @@
-"""Grism traces predicted from the exposure pointing with the SSC GDPS optical model.
+"""Grism and prism traces predicted from the exposure pointing with the SSC optical models.
 
 The L2 grism WCS can be hundreds of pixels off, while the GDPS model placed from the pointing
 keywords lands within a few pixels (program 1014 stars: first-order red end to 2 px in y and
@@ -8,7 +8,10 @@ offset, tilt and edge rows relative to each source's WCS position), so they seed
 The pointing and model evaluation follow github.com/RomanSpaceTelescope/GDPS_optical_model
 (V. Mehta, SSC/IPAC; N. Padmanabhan, Yale; MIT licence, see data/GDPS_LICENSE.md), whose
 configuration file and in-flight grism sensitivity (GRW+70 5824) ship in data/. GDPS detector
-pixels are 1-based (crpix 2044.5); L2 pixels here are 0-based. GDPS has no prism model yet.
+pixels are 1-based (crpix 2044.5); L2 pixels here are 0-based.
+
+GDPS has no prism model. The prism uses SSC's ground (TVAC) model from CRDS, with the in-flight
+grism model's chip distortion and an in-flight trace offset (`TRACE_OFFSET`).
 """
 
 from __future__ import annotations
@@ -21,11 +24,24 @@ from pathlib import Path
 import numpy as np
 from numpy.polynomial.polynomial import polyval2d
 
-from .calib import ELEMENTS, RowSolution, edge_indices, load_absflux
+from .calib import ELEMENTS, OPTMODEL, RowSolution, edge_indices, load_absflux, reference
 
 DATA = Path(__file__).parent / "data"
-GDPS_OPTMODEL = {"GRISM": "roman_wfi_grism_optmodel_20261214.yaml"}
+# The prism model is SSC's ground (TVAC) one, fetched from CRDS: the same coefficients as
+# roman_disperser's Roman_prism_OpticalModel_v0.8.yaml.
+GDPS_OPTMODEL = {"GRISM": "roman_wfi_grism_optmodel_20261214.yaml", "PRISM": OPTMODEL["PRISM"]}
 GDPS_ABSFLUX = {"GRISM": "roman_wfi_grism_absflux_20261214.asdf"}
+
+# Detector-pixel shift of whole first-order traces, x and y: coefficients of 1, xf, yf, xf^2,
+# xf yf, yf^2 in field position (deg). Prism: isolated Gaia stars on 26 cal 1.2 frames of
+# programs 1089 (WFI_CEN) and 1042 (WFI14_FULL), all 18 detectors, minus the ground model with
+# in-flight chip distortion; per-frame residuals 1.3 px in x and 0.8 rows.
+TRACE_OFFSET = {"PRISM": ((-38.05, 22.385, 5.984, 13.292, -17.632, 5.204),
+                          (53.628, 11.833, -37.49, 25.98, -8.957, 45.578))}
+
+# Elements whose wavelengths come from the model's rows. Ground prism traces run 0.3-2.4 rows
+# shorter edge to edge than the stars' (about 1%), so the prism keeps edge-based wavelengths.
+MODEL_WAVELENGTHS = ("GRISM",)
 
 # SIAF WFI_CEN, in-flight 2026-10-13: V2Ref, V3Ref ["], V3IdlYAngle [deg].
 WFI_CEN = dict(v2_ref=1686.548, v3_ref=-1014.664, v3_idl_y_angle=-60.14113)
@@ -138,15 +154,18 @@ class OpticalModel:
         self.plate_scale, self.pixel_scale = float(dm["plate_scale"]), float(dm["pixel_scale"])
         self.centres = {int(s): tuple(map(float, c)) for s, c in dm["xy_centers"].items()}
         self.distortion = {int(s): {k: np.array(v, float) for k, v in c.items()}
-                           for s, c in dm["chip_distortion"].items()}
+                           for s, c in (dm.get("chip_distortion") or {}).items()}
         self.wl_reference, self.wl_transform = float(om["wl_reference"]), str(om["wl_transform"]).lower()
         self.orders = {
             o: {k: np.array(v, float) for k, v in c.items()}
             for o, c in om["orders"].items() if np.ndim(c.get("xmap_ij_coeff", [])) == 2
         }
+        self.offset = None  # TRACE_OFFSET coefficients, applied to order 1
 
     def _chip(self, x, y, sca: int, key: str):
-        c = self.distortion[sca]
+        c = self.distortion.get(sca)
+        if c is None:  # ground models have no chip distortion
+            return np.asarray(x, float), np.asarray(y, float)
         u, v = (x - self.crpix[0]) / self.naxis[0], (y - self.crpix[1]) / self.naxis[1]
         ok = (x > -1000) & (x < self.naxis[0] + 1000) & (y > -1000) & (y < self.naxis[1] + 1000)
         xo = np.where(ok, polyval2d(u, v, c[f"xdist{key}_ij_coeff"]) * self.naxis[0] + self.crpix[0], np.nan)
@@ -172,9 +191,9 @@ class OpticalModel:
 
     def trace(self, xf, yf, sca: int, wl_um, order: str = "1"):
         """Detector (x, y), 1-based, of sources at FPA (xf, yf) at wavelengths wl_um: arrays (n_source, n_wl)."""
-        xf, yf = np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float))
+        xf0, yf0 = np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float))
         # The source goes to the detector and back, as in GDPS, so it is placed with the inverse distortion.
-        xf, yf = self.sca_to_fpa(*self.fpa_to_sca(xf, yf, sca), sca)
+        xf, yf = self.sca_to_fpa(*self.fpa_to_sca(xf0, yf0, sca), sca)
         c = self.orders[order]
         xm, ym = polyval2d(xf, yf, c["xmap_ij_coeff"]), polyval2d(xf, yf, c["ymap_ij_coeff"])
         crv = polyval2d(xf, yf, np.moveaxis(c["crv_ijk_coeff"], 0, 2))
@@ -183,7 +202,11 @@ class OpticalModel:
         a = wl - self.wl_reference if self.wl_transform == "linear" else np.log10(wl / self.wl_reference)
         dy = np.einsum("li,in->nl", a[:, None] ** np.arange(ids.shape[0]), ids)
         dx = np.einsum("nli,in->nl", dy[:, :, None] ** np.arange(crv.shape[0]), crv)
-        return self.mpa_to_sca(xm[:, None] + dx, ym[:, None] + dy, sca)
+        x, y = self.mpa_to_sca(xm[:, None] + dx, ym[:, None] + dy, sca)
+        if self.offset is not None and order == "1":
+            t = np.column_stack([np.ones_like(xf0), xf0, yf0, xf0 ** 2, xf0 * yf0, yf0 ** 2])
+            x, y = x + (t @ np.asarray(self.offset[0]))[:, None], y + (t @ np.asarray(self.offset[1]))[:, None]
+        return x, y
 
 
 @lru_cache(maxsize=2)
@@ -191,7 +214,13 @@ def optical_model(element: str = "GRISM") -> OpticalModel:
     name = GDPS_OPTMODEL.get(element.upper())
     if name is None:
         raise ValueError(f"the GDPS optical model has no {element} configuration")
-    return OpticalModel(DATA / name)
+    path = DATA / name
+    m = OpticalModel(path if path.exists() else reference(name))
+    if not m.distortion:
+        # Chip distortion places the detectors, so the grism's in-flight one serves both elements.
+        m.distortion = optical_model("GRISM").distortion
+    m.offset = TRACE_OFFSET.get(element.upper())
+    return m
 
 
 @lru_cache(maxsize=40)
@@ -336,7 +365,7 @@ def wavelength_solution(geom, xabs: float, yabs: float) -> tuple[TraceSolution, 
 
 
 def trace_prior(cut) -> TracePrior:
-    """The GDPS prior for a grism cutout with a WCS and pointing keywords."""
+    """The optical-model prior for a grism or prism cutout with a WCS and pointing keywords."""
     if cut.element not in GDPS_OPTMODEL:
         raise ValueError(f"the GDPS optical model has no {cut.element} configuration")
     w = cut.wcs

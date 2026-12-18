@@ -50,10 +50,11 @@ For each exposure:
    are measured relative to the WCS positions, so a WCS offset common to the frame cancels. A
    frame whose stars show a second image across the dispersion (a pointing jump during the
    exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it anyway.
-   Grism traces are first placed from the exposure pointing with the SSC GDPS optical model (see
-   below), and the stars are searched within ±20 px of that and over its predicted edges ±60 rows.
-   The planes then fit measured minus predicted. `gdps=False` (`--no-gdps`) searches the wide
-   window about the WCS positions instead, as the prism always does.
+   Traces are first placed from the exposure pointing with the SSC optical models (see
+   [GDPS trace model](#gdps-trace-model) and [Prism trace model](#prism-trace-model)), and the
+   stars are searched within ±20 px of that and over its predicted edges ±60 rows. The planes
+   then fit measured minus predicted. `gdps=False` (`--no-gdps`) searches the wide window about
+   the WCS positions.
 2. **Cross-dispersion profile.** The de-tilted profiles of the brightest isolated stars are
    stacked in five bands along the trace. Each is normalised to unit sum over ±6 px, the box that
    defines stellar trace fluxes.
@@ -66,8 +67,9 @@ For each exposure:
    half-plateau edges when it is bright enough. Otherwise the edges come from the star planes, and
    the grism stretch from the CRDS optical model when star blue edges are scarce. Grism
    wavelengths come from the GDPS dispersion instead (see [Wavelengths from GDPS](#wavelengths-from-gdps)),
-   unless `--no-gdps` is given or the frame falls back to the wide search. The grism red edge is
-   placed at each detector's own table cutoff (`calib.edge_indices`).
+   unless `--no-gdps` is given or the frame falls back to the wide search. Prism wavelengths
+   come from the edges on either route. The grism red edge is placed at each detector's own
+   table cutoff (`calib.edge_indices`).
 5. **Flux.** Per-row counts are divided by the CRDS sensitivity per row. A 2MASS tie then
    compares synthetic J and H of 2MASS stars' traces in the same frame with their catalogue
    magnitudes, applied as a factor linear in wavelength. Raw CRDS fluxes are 0.4–0.7 mag faint.
@@ -103,7 +105,7 @@ H 21.74), J 19.37, H 19.25 for 2026zjg without a host model (19.37, 19.25), and 
 0.05 mag frame by frame. The doubled frames among these are still refused.
 `trace_model` in each frame's summary says which route placed it. If the GDPS-seeded search finds fewer
 than three isolated stars, or the cutout has no WCS or pointing keywords, the frame falls back to
-the wide search. GDPS has no prism model yet, so prism frames always use the wide search.
+the wide search. Prism frames take the same route with the model in [Prism trace model](#prism-trace-model).
 
 ### Wavelengths from GDPS
 
@@ -133,6 +135,57 @@ On the same frames the GDPS wavelengths follow the model to 0.1 nm (knots every 
 a straight line between the edges would be off by up to 3 nm near detector corners). Edge-based
 wavelengths take their stretch from the star planes or from the target's own edges, which leaves
 the 2026aaqg scatter above.
+
+### Prism trace model
+
+GDPS has no prism model. `gdps.py` uses SSC's ground (TVAC) prism model,
+`roman_wfi_prism_optmodel_ctx0001.yaml`, fetched from CRDS at run time like the other CRDS
+references; the `optical-model-prism-v0.8` release of
+[roman-grs-pit/roman_disperser_data](https://github.com/roman-grs-pit/roman_disperser_data)
+(`Roman_prism_OpticalModel_v0.8.yaml`, used by roman_disperser since v0.14.0) holds the same
+coefficients. It has the grism model's layout (`orders/1` with `xmap_ij_coeff`, `ymap_ij_coeff`,
+`crv_ijk_coeff`, `ids_ijk_coeff`) and its dispersion polynomials run in log10(λ / 1.2 µm), so a
+trace spans about 200 rows from 0.75 to 1.85 µm, at 2 nm per row at the blue end and 9 nm per row
+at the red. Two in-flight terms place it on the sky:
+
+- **Chip distortion.** The ground model has none, so it takes the in-flight grism model's, which
+  places the detectors and applies to both elements. Within a detector it cuts the robust
+  scatter of stars' edge rows about the prediction from a median of 2.3 rows (up to 5.9) to
+  0.7-0.9 (up to 2.6).
+- **Trace offset.** Ground traces land 27-47 px to the right of the stars' traces and 48-70
+  rows below them, by amounts that vary smoothly across the focal plane. `gdps.TRACE_OFFSET`
+  moves whole traces by a quadratic in field position, fitted to isolated Gaia stars on 26 cal
+  1.2 frames: one 1089 exposure (WFI_CEN, all 18 detectors) and one 1042 exposure (WFI14_FULL,
+  8 detectors).
+
+Measured minus model on isolated stars, as plane offsets at the detector centre from the
+package's own model-seeded search:
+
+| Exposure | Trace x | Blue edge | Red edge |
+|---|---|---|---|
+| 1089 `r0108905039001002001_0001` (cal 1.2.0), 18 detectors, 55-84 stars each (fit) | −0.1 to +0.9 px | +0.1 to +1.6 rows | −1.3 to +0.2 rows |
+| 1042 `r0104201001001014001_0001` (cal 1.2.0), 10 detectors, 14-24 stars each (8 in the fit) | −0.9 to −0.2 px | −1.8 to +0.6 rows | −1.4 to −0.2 rows |
+| 1017 `r0101701001001004001_0001` (cal 1.2.0), 9 detectors, 24-38 stars each (held out) | −0.6 to +0.5 px | −0.8 to +0.6 rows | −2.2 to −0.8 rows |
+| 1016 `r0101601001001002002_0001` (cal 1.2.0), 9 detectors, 3-15 stars each (held out) | −2.1 to −0.5 px | −1.8 to −0.6 rows | −3.5 to −1.5 rows |
+| 2026wpy prism 149 s, WFI04 (cal 1.0.2, BORESIGHT) | +10.1 px | −15.7 rows | −16.0 rows |
+| 2026zjg prism 149 s, WFI17 (cal 1.0.2, BORESIGHT) | −3.9 px | −22.2 rows | −23.8 rows |
+
+The cal 1.0.2 offsets match the grism's on the same visits (+9.5 px, −14 and −16 rows; −4.0 px,
+−11 and −24 rows), so they are pointing errors common to both elements, and the star planes
+absorb them. The model-seeded search finds between 3 fewer and 5 more isolated stars than the
+wide search on each frame. On the bottom row of the focal plane (WFI03, 06, 09, 12, 15, 18) prism traces end 150-176
+rows below the WCS row, past the wide window's −125: there the wide search measures no red edges
+(0 of 47-67 stars on the 1089 frames, 0 of 22-31 on 1017), and the model route measures them.
+
+Prism wavelengths stay edge-based on both routes (`gdps.MODEL_WAVELENGTHS`), since the ground
+model's traces run 0.3-2.4 rows (median 1.3) shorter edge to edge than the stars', about 1% in
+scale. `gdps.wavelength_solution` handles the prism's dispersion all the same: knots every 20
+table pixels follow it to 0.13 nm. With the wide search (`--no-gdps`) for comparison, the model
+route gives J 21.04, H 21.37 for 2026wpy (J 21.01, H 21.40) and J 19.70, H 19.71 for 2026zjg
+(19.71, 19.73), from the same edge rows and a trace x within 0.3 px. On 2026wpy the 2MASS tie
+loses one of the wide route's four stars, whose trace sits 4 px off its plane prediction.
+`tests/data/prism_1089_wfi15_star.fits.gz` (made by `tests/data/make_prism_fixture.py`) holds a
+bottom-row star whose trace the model places to 0.8 px in x and 1.1 rows at the edges.
 
 ## Whole-field grism extraction
 
@@ -174,7 +227,7 @@ Checks on program 1042 (4 × 298 s, 72 frames, 0.41 deg²):
 - **Container.** Jobs run in `/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest`.
 
 Limits:
-- **Grism only.** GDPS has no prism model.
+- **Grism only.** Field extraction uses GDPS's in-flight grism sensitivity and zeroth orders, which have no prism counterpart.
 - **Outside Legacy.** `--catalog roman` needs imaging in the same program (1048 has none), and there it has no photo-z.
 - **Large galaxies with `--catalog roman`.** The L2 catalogues split galaxies larger than about 2″ into knots and put their sizes at about half Legacy's, so on 1042 a third of them lose their spectra to neighbour masking. `--catalog both` keeps Legacy's sources there and loses 2%.
 - **Calibration checked on 1042 alone.** The wavelength shift and the flux scale were measured only there, at cal 1.2.
