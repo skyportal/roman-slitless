@@ -169,7 +169,7 @@ Checks on program 1042 (4 × 298 s, 72 frames, 0.41 deg²):
 - **Roman catalogue.** Against a Legacy run measured the same way, `--catalog roman` finds 95% of the Legacy sources (86% at z = 24–24.5) and four times as many in all. DESI Hα+[NII] centroids scatter by 0.84 nm against 1.33 nm; the Gaia-tied near-infrared positions account for about half of the difference. It finds 402 Hα emitters at S/N ≥ 7 against 340, and the negated spectra give 17% as many against 11%. Most of the gain is multi-line redshifts of sources Legacy lacks, and the negated spectra match a third of those.
 
 `field dag` writes `field.dag`, `extract.sub`, `reduce.sub` and `run.sh` into the field directory. Submit with `condor_submit_dag field.dag` from there.
-- **Extraction jobs.** One per exposure: 18 detector frames read from MAST one at a time, using about 33 s and 2.5 GB each at 1042's density. At most `--max-jobs` run at once.
+- **Extraction jobs.** One per exposure: 18 detector frames read from MAST one at a time, using about 33 s and 2.5 GB each at 1042's density. At most `--max-jobs` run at once. An exposure with no catalogued source near any of its frames is refused without reading them, as are 1047's four LMC-bar exposures with the Legacy catalogue (DR10 has no sources there).
 - **Reduce job.** It receives every frame (about 10 MB each), combines them and finds lines, so it suits fields of up to a few hundred exposures.
 - **Container.** Jobs run in `/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest`.
 

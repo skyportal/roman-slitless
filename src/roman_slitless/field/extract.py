@@ -556,7 +556,8 @@ def run(field: Path, obs_ids=None, fits_dir: Path | None = None, overwrite: bool
 
     Frames go exposure by exposure. One refused by the pointing checks with fewer than MIN_STARS stars of its
     own waits for the rest of its exposure, then is extracted again with the pointing pooled over the
-    exposure's frames, those already on disk included.
+    exposure's frames, those already on disk included. An exposure with no catalogued source near any of its
+    frames is refused without reading them.
     keep_going: a frame that fails is written as refused ("error: ...") and the rest carry on.
     """
     field = Path(field)
@@ -597,6 +598,10 @@ def run(field: Path, obs_ids=None, fits_dir: Path | None = None, overwrite: bool
         if overwrite or not (out / f"{obs}.npz").exists():
             groups.setdefault(exposure_key(obs), []).append(obs)
     for key, group in groups.items():
+        if all(near_polygon(catalog, parse_polygon(r)).empty for o, r in regions.items() if exposure_key(o) == key):
+            for obs in group:  # nothing to extract, and no sibling needs these frames' stars
+                save(obs, _empty(obs, obs.split("_")[2].upper(), "no catalogued sources"))
+            continue
         parts, held = [], {}
         for obs in group:
             res, planes = extract(obs)

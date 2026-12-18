@@ -387,3 +387,26 @@ def test_run_places_frames_short_of_stars_from_their_exposure(tmp_path, monkeypa
     calls.clear()
     extract.run(tmp_path, [obs[2]], overwrite=True)  # its siblings' stars come from their files
     assert calls[-1][1]["dx"]["n"] == 23
+
+
+def test_run_refuses_an_exposure_with_no_catalogued_source_without_reading_it(tmp_path, monkeypatch):
+    obs = [f"r0104701001001001001_0001_wfi{d:02d}_grism" for d in (1, 2)]
+    obs += [f"r0104701004001012001_0001_wfi{d:02d}_grism" for d in (1, 2)]
+    regions = [_square(80.4, -69.4), _square(80.4, -69.2), _square(73.0, -67.3), _square(73.0, -67.1)]
+    pd.DataFrame(dict(obs_id=obs, s_region=regions)).to_csv(tmp_path / "exposures.csv", index=False)
+    pd.DataFrame(dict(id=[1], ra=[73.0], dec=[-67.1])).to_csv(tmp_path / "catalog.csv", index=False)
+    pd.DataFrame(dict(ra=[80.4], dec=[-69.4], mag=[15.0])).to_csv(tmp_path / "gaia.csv", index=False)
+    read = []
+
+    def fake(cut, catalog, gaia, poly, reject_doubled=True, pooled=None, planes=None):
+        return extract._empty(cut, "WFI01", "")
+
+    monkeypatch.setattr(extract, "read_frame", lambda o, exp, fits_dir=None: read.append(o) or o)
+    monkeypatch.setattr(extract.gdps, "trace_prior", lambda cut: None)
+    monkeypatch.setattr(extract, "star_planes", lambda cut, prior, gaia: (None, {}, extract.no_stars()))
+    monkeypatch.setattr(extract, "extract_frame", fake)
+    extract.run(tmp_path)
+    # the second exposure's uncovered wfi01 is still read: its stars can place its covered sibling
+    assert read == obs[2:]
+    refused = {o: str(np.load(tmp_path / "frames" / f"{o}.npz")["refused"]) for o in obs}
+    assert refused[obs[0]] == refused[obs[1]] == "no catalogued sources" and refused[obs[2]] == ""
