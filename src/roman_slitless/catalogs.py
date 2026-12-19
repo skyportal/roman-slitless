@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import time
 
 import numpy as np
 import pandas as pd
@@ -21,8 +22,21 @@ class CatalogError(RuntimeError):
     """A catalogue service answered, but not with a table."""
 
 
-def _tap_csv(url: str, query: str, timeout: float = 300) -> pd.DataFrame:
-    r = requests.get(url, params=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query), timeout=timeout)
+def _tap_csv(url: str, query: str, timeout: float = 300, tries: int = 4, wait: float = 30.0) -> pd.DataFrame:
+    """Run an ADQL query. Connection failures, timeouts and 429/5xx answers are retried with growing waits
+    (30, 90, 270 s by default): IRSA refuses or drops connections when many jobs query it at once."""
+    for i in range(tries):
+        try:
+            r = requests.get(url, params=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query),
+                             timeout=(min(60, timeout), timeout))
+            if r.status_code == 429 or r.status_code >= 500:
+                r.raise_for_status()
+            break
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as ex:
+            if i == tries - 1:
+                raise
+            log.warning("%s: %s; retrying in %.0f s", url, ex, wait * 3**i)
+            time.sleep(wait * 3**i)
     r.raise_for_status()
     # Maintenance pages (HTML) and TAP errors (VOTable) both come back with status 200.
     if r.text.lstrip()[:1] == "<":
@@ -45,9 +59,11 @@ GAIA_SERVICES = (
 def gaia(ra: float, dec: float, radius_deg: float = 0.2, gmax: float = 20.0) -> pd.DataFrame:
     """Gaia DR3 sources with columns id, ra, dec, mag (G), bp_rp, from the first service that answers."""
     errors = []
-    for url, query in GAIA_SERVICES:
+    for k, (url, query) in enumerate(GAIA_SERVICES):
         try:
-            g = _tap_csv(url, query.format(ra=ra, dec=dec, radius=radius_deg, gmax=gmax), timeout=120)
+            # retry only the last service: the others have a fallback
+            g = _tap_csv(url, query.format(ra=ra, dec=dec, radius=radius_deg, gmax=gmax), timeout=120,
+                         tries=4 if k == len(GAIA_SERVICES) - 1 else 1)
         except (requests.RequestException, CatalogError) as ex:
             log.warning("Gaia query failed (%s); trying the next service", ex)
             errors.append(str(ex))

@@ -115,7 +115,20 @@ class TracePosition:
 
 
 def predict_trace(cut: Cutout, geom: Geometry) -> TracePosition:
-    g = geom.at(cut.xpix + cut.x0, cut.ypix + cut.y0)
+    """Target trace from the star planes. When only one edge plane exists (sparse fields often give no measurable
+    red edges), the other edge is placed one table span away using the CRDS optical-model stretch."""
+    xabs, yabs = cut.xpix + cut.x0, cut.ypix + cut.y0
+    g = geom.at(xabs, yabs)
+    el = ELEMENTS[geom.element]
+    fin = {k: np.isfinite(g.get(k, np.nan)) for k in ("blue", "red")}
+    if fin["blue"] != fin["red"]:
+        i_blue, i_red = edge_indices(el.name, geom.detector)
+        span = optmodel_stretch(el.name, geom.detector, xabs, yabs) * (i_red - i_blue)
+        toward_red = -1.0 if el.blue_up else 1.0
+        if fin["blue"]:
+            g["red"] = g["blue"] + toward_red * span
+        else:
+            g["blue"] = g["red"] - toward_red * span
     missing = [k for k in ("dx", "tilt", "blue", "red") if not np.isfinite(g.get(k, np.nan))]
     if missing:
         raise ValueError(f"the star geometry has no {', '.join(missing)} plane to place the target's trace")
@@ -247,6 +260,8 @@ def solve_rows(element: str, detector: str, y_blue: float, y_red: float, fallbac
     """(solution, source): from measured edges when they are trustworthy, else from the fallback."""
     i_blue, i_red = edge_indices(element, detector)
     n = i_red - i_blue
+    if fallback is not None and not (np.isfinite(fallback.stretch) and np.isfinite(fallback.y_ref)):
+        fallback = None  # a NaN fallback would silently blank every wavelength
     both = np.isfinite(y_blue) and np.isfinite(y_red)
     if both and (fallback is None or abs(abs(y_red - y_blue) / (fallback.stretch * n) - 1) < tolerance):
         return RowSolution.from_edges(element, detector, y_blue, y_red), "edges"

@@ -5,7 +5,7 @@ import pytest
 
 import roman_slitless.extract as ex
 import roman_slitless.pipeline as pl
-from roman_slitless.calib import ELEMENTS
+from roman_slitless.calib import ELEMENTS, edge_indices
 from roman_slitless.cutout import DO_NOT_USE, HOT, NO_GAIN_VALUE, OTHER_BAD_PIXEL, UNRELIABLE_SLOPE
 from roman_slitless.extract import cross_profile, extract_rows, predict_trace, refine_trace
 from roman_slitless.geometry import Geometry, doubling, edge_crossings, fit_geometry, star_traces
@@ -127,11 +127,12 @@ def test_geometry_without_isolated_stars_is_refused(frame):
         fit_geometry(t.assign(crowded=True), "PRISM", "WFI04")
 
 
-def test_trace_prediction_needs_both_edge_planes(frame):
+def test_trace_prediction_needs_an_edge_plane(frame):
     cut, _, _, geom = frame
     partial = Geometry(geom.element, geom.detector, dict(geom.coef), geom.rms, geom.n)
     partial.coef["blue"] = np.array([np.nan, 0.0, 0.0])
-    with pytest.raises(ValueError, match="no blue plane"):
+    partial.coef["red"] = np.array([np.nan, 0.0, 0.0])
+    with pytest.raises(ValueError, match="no blue, red plane"):
         predict_trace(cut, partial)
 
 
@@ -190,3 +191,17 @@ def test_flagged_bad_pixels_are_masked_before_the_fit(frame):
         else:
             assert got.nclip[0] == 0
             assert got.counts[0] == pytest.approx(clean.counts[0], abs=0.3 * clean.counts_err[0])
+
+
+@pytest.mark.parametrize("missing", ["red", "blue"])
+def test_one_edge_plane_is_completed_from_the_optical_model(frame, monkeypatch, missing):
+    """Sparse fields often give blue edges but no red ones; the other edge is one table span away."""
+    cut, _, _, geom = frame
+    i_blue, i_red = edge_indices("PRISM", geom.detector)
+    stretch = (TRUTH["blue"] - TRUTH["red"]) / (i_red - i_blue)
+    monkeypatch.setattr(ex, "optmodel_stretch", lambda *a, **k: stretch)
+    partial = Geometry(geom.element, geom.detector, dict(geom.coef), geom.rms, geom.n)
+    partial.coef[missing] = np.array([np.nan, 0.0, 0.0])
+    pos = predict_trace(cut, partial)
+    assert pos.y_blue == pytest.approx(cut.ypix + TRUTH["blue"], abs=0.6)
+    assert pos.y_red == pytest.approx(cut.ypix + TRUTH["red"], abs=0.6)

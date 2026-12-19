@@ -121,14 +121,11 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         sol, src = solve_rows(el.name, det, yb, yr, fallback)
 
     table = load_absflux(el.name, det)
-    wl, sens = sol.evaluate(rows.row.values, table)
     tie, tie_stars = FluxTie.none(), pd.DataFrame()
     if tmass is not None and len(tmass):
         tx, ty, tin = star_pixels(cut, tmass)
         tie, tie_stars = tie_2mass(cut, tmass[tin], tx[tin], ty[tin], geom, table)
-    fac = tie.factor(wl)
-    rows["wavelength_nm"], rows["sens"] = wl, sens
-    rows["flam"], rows["flam_err"] = rows.counts / sens * fac, rows.counts_err / sens * fac
+    calibrate_rows(rows, sol, tie, table)
     meta = dict(
         obs_id=cut.meta.get("OBS_ID"), element=el.name, detector=det, mjd_mid=cut.meta.get("MJD_MID"),
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
@@ -141,7 +138,85 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         tie=dict(dJ=tie.dJ, dH=tie.dH, eJ=tie.eJ, eH=tie.eH, n=tie.n, source=tie.source),
         model=model or ("host+linear" if host is not None else "linear"), window=window,
     )
-    return FrameSpectrum(rows, meta)
+    fs = FrameSpectrum(rows, meta)
+    fs.calibration = dict(solution=sol, tie=tie)  # for apply_light_offset
+    return fs
+
+
+def calibrate_rows(rows: pd.DataFrame, sol, tie: FluxTie, table=None) -> None:
+    """Wavelengths, sensitivity and fluxes per row from a row solution and flux tie (in place)."""
+    wl, sens = sol.evaluate(rows.row.values, table)
+    fac = tie.factor(wl)
+    rows["wavelength_nm"], rows["sens"] = wl, sens
+    rows["flam"], rows["flam_err"] = rows.counts / sens * fac, rows.counts_err / sens * fac
+
+
+def drow_dsky(cut: Cutout, ra: float, dec: float, step_arcsec: float = 1.0):
+    """Rows the target's trace moves per arcsec of sky offset east and north: (dy/dE, dy/dN)."""
+    y0 = cut.world_to_pix(ra, dec)[1][0]
+    ye = cut.world_to_pix(ra + step_arcsec / 3600 / np.cos(np.radians(dec)), dec)[1][0]
+    yn = cut.world_to_pix(ra, dec + step_arcsec / 3600)[1][0]
+    return [float((ye - y0) / step_arcsec), float((yn - y0) / step_arcsec)]
+
+
+def edge_shift(meta: dict) -> float | None:
+    """Rows by which the measured trace edges sit from the star geometry's prediction (None without an edge).
+    With both edges, their mean: a shift of the light, not a change in the trace's length."""
+    db, dr = meta["y_blue"] - meta["y_blue_geometry"], meta["y_red"] - meta["y_red_geometry"]
+    return {"edges": (db + dr) / 2, "red edge": dr, "blue edge": db}.get(meta.get("wavelength_from"))
+
+
+def fit_light_offset(frames, min_frames: int = 2, clip: float = 3.0, floor_rows: float = 2.0) -> dict | None:
+    """Where the target's light is relative to the extraction position, from its frames with measured edges.
+
+    Frames taken at different roll angles project a sky offset onto the dispersion differently, so the
+    edge shifts (`edge_shift`) of frames whose wavelengths come from their own edges fix the offset in both
+    directions; at one roll angle only its component along that dispersion (a least-norm solution).
+    Robust: frames more than max(clip x MAD, floor_rows) from the fit are dropped. None when fewer than
+    min_frames frames have edges.
+    """
+    A, s = [], []
+    for f in frames:
+        d, J = edge_shift(f.meta), f.meta.get("drow_dsky")
+        if d is None or J is None or not (np.isfinite(d) and np.all(np.isfinite(J))):
+            continue
+        A.append(J)
+        s.append(d)
+    if len(s) < min_frames:
+        return None
+    A, s = np.asarray(A, float), np.asarray(s, float)
+    keep = np.ones(len(s), bool)
+    for _ in range(10):
+        off = np.linalg.lstsq(A[keep], s[keep], rcond=1e-3)[0]
+        res = s - A @ off
+        new = np.abs(res) <= max(clip * 1.4826 * np.median(np.abs(res[keep])), floor_rows)
+        if new.sum() < min_frames or (new == keep).all():
+            break
+        keep = new
+    sv = np.linalg.svd(A[keep], compute_uv=False)
+    return dict(east_arcsec=float(off[0]), north_arcsec=float(off[1]), n_frames=int(keep.sum()), n_edges=len(s),
+                rms_rows=float(np.sqrt(np.mean(res[keep] ** 2))), rank=int((sv > 0.1 * sv[0]).sum()))
+
+
+def apply_light_offset(frames, offset: dict, min_rows: float = 0.5) -> int:
+    """Shift the wavelengths of frames that had no edge of their own (wavelength_from "geometry") by the
+    fitted light offset projected onto their dispersion; returns how many were shifted."""
+    n = 0
+    off = np.array([offset["east_arcsec"], offset["north_arcsec"]])
+    for f in frames:
+        J, cal = f.meta.get("drow_dsky"), getattr(f, "calibration", None)
+        if f.meta.get("wavelength_from") != "geometry" or J is None or cal is None:
+            continue
+        d = float(np.dot(J, off))
+        f.meta["light_offset_rows"] = d
+        if abs(d) < min_rows:
+            continue
+        sol = cal["solution"].shifted(d)
+        calibrate_rows(f.rows, sol, cal["tie"])
+        cal["solution"] = sol
+        f.meta.update(wavelength_from="geometry+offset", y_blue=sol.y_blue, y_red=sol.y_red)
+        n += 1
+    return n
 
 
 @dataclass
@@ -151,13 +226,19 @@ class TargetResult:
     frames: list[FrameSpectrum] = field(default_factory=list)
     combined: dict[str, pd.DataFrame] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
+    light_offset: dict | None = None
 
 
 def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=None, host: str | None = "legacy",
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
-                  trace_shift: float | None = None, reject_doubled: bool = True, gdps: bool = True) -> TargetResult:
-    """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts."""
+                  trace_shift: float | None = None, reject_doubled: bool = True, gdps: bool = True,
+                  light_offset: bool = True) -> TargetResult:
+    """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts.
+
+    light_offset: fit where the light is from the frames with measured trace edges and shift the wavelengths
+    of the frames without (`fit_light_offset`, `apply_light_offset`); the fit is in `TargetResult.light_offset`.
+    """
     from . import catalogs
 
     res = TargetResult(ra, dec)
@@ -166,9 +247,11 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
         from .mast import find_exposures
 
         exps = find_exposures(ra, dec, elements=tuple(e.upper() for e in elements), calib_level=2)
-        if obs_ids:
-            exps = exps[exps.obs_id.isin(obs_ids)]
         names = list(exps.obs_id)
+        if obs_ids:
+            # obs_ids MAST's search does not list yet (files already on the public S3 bucket) are read
+            # all the same: retrieve_product serves them, and l2_cutout drops any that miss the target
+            names = [o for o in names if o in set(obs_ids)] + [o for o in obs_ids if o not in set(names)]
 
         def get(obs):
             el = obs.rsplit("_", 1)[-1].upper()
@@ -201,10 +284,23 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
             except ValueError:
                 hp = None
         try:
-            res.frames.append(reduce_frame(cut, stars, tmass, host=hp, trace_shift=trace_shift,
-                                           reject_doubled=reject_doubled, gdps=gdps))
+            fs = reduce_frame(cut, stars, tmass, host=hp, trace_shift=trace_shift, reject_doubled=reject_doubled,
+                              gdps=gdps)
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
+            continue
+        if cut.wcs is not None:
+            try:
+                fs.meta["drow_dsky"] = drow_dsky(cut, ra, dec)
+            except Exception:
+                pass
+        res.frames.append(fs)
+    # Frames too faint to measure their own trace edges take their wavelengths from the star geometry at the
+    # extraction position. When the light sits elsewhere (a TNS position off the source, a host's light away
+    # from the transient) their lines shift by tens of nm; the bright frames' edges say where it is.
+    res.light_offset = fit_light_offset(res.frames) if light_offset else None
+    if res.light_offset:
+        res.light_offset["frames_shifted"] = apply_light_offset(res.frames, res.light_offset)
     for el in {f.meta["element"] for f in res.frames}:
         fr = [f for f in res.frames if f.meta["element"] == el]
         res.combined[el] = combine(fr, default_bins(el, bin_nm))
