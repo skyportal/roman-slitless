@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -125,7 +127,13 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     if tmass is not None and len(tmass):
         tx, ty, tin = star_pixels(cut, tmass)
         tie, tie_stars = tie_2mass(cut, tmass[tin], tx[tin], ty[tin], geom, table)
+    if sol is None:
+        raise ValueError("no wavelength solution: no measured trace edges and no edge planes from the stars")
     calibrate_rows(rows, sol, tie, table)
+    if not np.isfinite(rows.wavelength_nm).any():
+        raise ValueError(f"no finite wavelengths from the {src} row solution (stretch {sol.stretch})")
+    if not np.isfinite(rows.flam).any():
+        raise ValueError("no finite fluxes on the target's trace")
     meta = dict(
         obs_id=cut.meta.get("OBS_ID"), element=el.name, detector=det, mjd_mid=cut.meta.get("MJD_MID"),
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
@@ -229,16 +237,47 @@ class TargetResult:
     light_offset: dict | None = None
 
 
+@contextmanager
+def progress(on: bool = True):
+    """Show the package's progress messages while inside; on stderr unless logging is already configured."""
+    lg = logging.getLogger("roman_slitless")
+    if not on or lg.isEnabledFor(logging.INFO):
+        yield
+        return
+    handler = None
+    if not lg.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+        lg.addHandler(handler)
+    level = lg.level
+    lg.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        lg.setLevel(level)
+        if handler is not None:
+            lg.removeHandler(handler)
+
+
 def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=None, host: str | None = "legacy",
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
                   trace_shift: float | None = None, reject_doubled: bool = True, gdps: bool = True,
-                  light_offset: bool = True) -> TargetResult:
+                  light_offset: bool = True, verbose: bool = True) -> TargetResult:
     """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts.
 
     light_offset: fit where the light is from the frames with measured trace edges and shift the wavelengths
     of the frames without (`fit_light_offset`, `apply_light_offset`); the fit is in `TargetResult.light_offset`.
+    verbose: report each step and each frame's outcome as it goes (`progress`). Frames that fail are in
+    `TargetResult.failed` with the reason either way.
     """
+    with progress(verbose):
+        return _reduce_target(ra, dec, elements, obs_ids, host, bin_nm, workers, cutouts, stars, tmass,
+                              trace_shift, reject_doubled, gdps, light_offset)
+
+
+def _reduce_target(ra, dec, elements, obs_ids, host, bin_nm, workers, cutouts, stars, tmass, trace_shift,
+                   reject_doubled, gdps, light_offset) -> TargetResult:
     from . import catalogs
 
     res = TargetResult(ra, dec)
@@ -246,28 +285,40 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
         from .l2 import l2_cutout
         from .mast import find_exposures
 
+        log.info("searching MAST for L2 %s exposures covering %.6f %+.6f", "/".join(elements), ra, dec)
         exps = find_exposures(ra, dec, elements=tuple(e.upper() for e in elements), calib_level=2)
         names = list(exps.obs_id)
         if obs_ids:
             # obs_ids MAST's search does not list yet (files already on the public S3 bucket) are read
             # all the same: retrieve_product serves them, and l2_cutout drops any that miss the target
             names = [o for o in names if o in set(obs_ids)] + [o for o in obs_ids if o not in set(names)]
+        if not names:
+            log.warning("no L2 %s exposure covers %.6f %+.6f", "/".join(elements), ra, dec)
+        else:
+            log.info("reading %d exposures from MAST (about 1 min each, %d at a time)", len(names), workers)
 
         def get(obs):
             el = obs.rsplit("_", 1)[-1].upper()
+            t0 = time.monotonic()
             try:
-                return l2_cutout(obs, ra, dec, half_x=4096, half_y=HALF_ROWS.get(el, 600))
+                cut = l2_cutout(obs, ra, dec, half_x=4096, half_y=HALF_ROWS.get(el, 600))
             except Exception as ex:  # one bad file should not stop the rest
                 res.failed[obs] = f"cutout: {ex}"
+                log.warning("%s: no cutout: %s", obs, ex)
                 return None
+            log.info("%s: read in %.0f s", obs, time.monotonic() - t0)
+            return cut
 
         with ThreadPoolExecutor(workers) as ex:
             cutouts = [c for c in ex.map(get, names) if c is not None]
+    if stars is None or tmass is None:
+        log.info("querying Gaia DR3 and 2MASS within 0.25 deg")
     if stars is None:
         stars = catalogs.gaia(ra, dec, 0.25)
     elif "mag" not in stars and "phot_g_mean_mag" in stars:
         stars = stars.rename(columns={"phot_g_mean_mag": "mag"})
     tmass = catalogs.tmass(ra, dec, 0.25) if tmass is None else tmass
+    log.info("%d Gaia stars for the trace geometry, %d 2MASS stars for the flux tie", len(stars), len(tmass))
     img = None
     if host == "legacy":
         try:
@@ -288,7 +339,11 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                               gdps=gdps)
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
+            log.warning("%s: not extracted: %s", cut.meta.get("OBS_ID"), ex)
             continue
+        m = fs.meta
+        log.info("%s: extracted (%s traces, wavelengths from %s, trace S/N %.0f, %s tie from %d stars)",
+                 m["obs_id"], m["trace_model"], m["wavelength_from"], m["trace_snr"], m["tie"]["source"], m["tie"]["n"])
         if cut.wcs is not None:
             try:
                 fs.meta["drow_dsky"] = drow_dsky(cut, ra, dec)
@@ -304,4 +359,9 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
     for el in {f.meta["element"] for f in res.frames}:
         fr = [f for f in res.frames if f.meta["element"] == el]
         res.combined[el] = combine(fr, default_bins(el, bin_nm))
+        log.info("%s: %d frames combined", el, len(fr))
+    if not res.frames:
+        log.warning("no frame was extracted; TargetResult.failed has the reason for each")
+    elif res.failed:
+        log.info("%d frames failed; TargetResult.failed has the reasons", len(res.failed))
     return res

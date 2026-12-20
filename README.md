@@ -9,12 +9,30 @@ of a 207 MB file, in about 15 s.
 
 ## Install
 
+The package needs Python 3.11 or later; the `python3` that ships with macOS is older, so make
+an environment first, with conda or with a Python from python.org or Homebrew. With pip:
+
 ```bash
-uv sync --extra roman --extra plot
+conda create -n roman-slitless python=3.12    # or: python3.12 -m venv roman-slitless-env
+conda activate roman-slitless                 # or: source roman-slitless-env/bin/activate
+pip install "roman-slitless[roman,plot] @ git+https://github.com/skyportal/roman-slitless"
+```
+
+To work on the code, clone it and install it editable:
+
+```bash
+git clone https://github.com/skyportal/roman-slitless
+cd roman-slitless
+pip install -e ".[roman,plot]" pytest
+pytest
 ```
 
 The `roman` extra (roman_datamodels, gwcs) is needed to read L2 WCS. `siaf` (pysiaf) places
-targets on L1 exposures, which carry no WCS.
+targets on L1 exposures, which carry no WCS. The examples below use
+[uv](https://docs.astral.sh/uv/), which keeps its own environment for the clone:
+`uv sync --extra roman --extra plot` installs it, and `uv run <command>` runs a command in it.
+With pip, drop the `uv run` prefix. The same code is also published as a container image,
+`ghcr.io/skyportal/roman-slitless:latest`.
 
 ## Use
 
@@ -38,7 +56,15 @@ from roman_slitless import reduce_target
 res = reduce_target(243.8978, 57.7320, elements=["PRISM"])
 res.combined["PRISM"]      # wavelength_nm, flam, flam_err (W m^-2 nm^-1), nframes
 res.frames[0].meta         # per-exposure diagnostics
+res.failed                 # obs_id -> why that exposure gave no spectrum
 ```
+
+`reduce_target` reads every exposure covering the target from MAST's S3 bucket, 10-30 s each
+and four at a time on a fast connection, then queries Gaia and 2MASS; a target with 14 prism
+exposures takes about 2 minutes, longer on a slower connection. It reports each step and each
+exposure's outcome on stderr as it goes; `verbose=False` turns that off, and a program that
+configures `logging` itself gets the same messages from the `roman_slitless` logger. An exposure
+that gives no spectrum is left out of the combined one, and `res.failed` says why.
 
 ## Method
 
