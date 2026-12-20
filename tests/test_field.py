@@ -141,6 +141,47 @@ def test_lines_find_halpha_and_oiii():
     assert r["z_best"] == pytest.approx(z, abs=0.002)
 
 
+def _one_source(f, e, shape_r=0.0, kind="PSF", half=3):
+    grid = combine.GRID
+    sp = dict(id=np.array([1]), grid=grid, flux=f[None].astype(np.float32), err=e[None].astype(np.float32),
+              nexp=np.full((1, len(grid)), 3, np.uint8), zeroth=np.zeros((1, len(grid)), bool),
+              overlap=np.zeros((1, len(grid))), half=np.array([half], np.uint8), frames=np.array(["a"], object))
+    cat = pd.DataFrame(dict(id=[1], ra=[10.0], dec=[0.0], type=[kind], shape_r=[shape_r], galaxy=[True],
+                            in_footprint=[True], mag_z=[22.0], z_phot_median=[1.2], z_phot_l68=[1.1], z_phot_u68=[1.3]))
+    return sp, cat
+
+
+def test_halpha_blend_broader_than_the_filter_comes_back_whole():
+    """l1_flux is the full Halpha+[NII] flux of a line 2.3x the detection filter's width on a sloped continuum."""
+    rng = np.random.default_rng(5)
+    grid, z, ha, n2, s = combine.GRID, 1.2, 300.0, 0.3, 2.7
+    f = 20 + 0.02 * (grid - 1400)
+    for rest, amp in ((656.46, ha), (658.52, n2 * ha), (654.99, n2 * ha / lines.NII_RATIO)):
+        f += amp * np.exp(-0.5 * ((grid - rest * (1 + z)) / s) ** 2) / (s * np.sqrt(2 * np.pi))
+    e = np.full(len(grid), 1.0)
+    sp, cat = _one_source(f + rng.normal(0, 1.0, len(grid)), e)
+    peaks, _ = lines.find_lines(grid, sp["flux"][0].astype(float), e, lines.line_sigma(0.0))
+    assert max(p["a"] for p in peaks) < 0.8 * ha  # the matched filter's own estimate
+
+    _, objs = lines.find_all(sp, cat)
+    o = objs.iloc[0]
+    cgs = lines.FLUX_CGS * lines.APCOR
+    assert o.best_line == "Ha"
+    assert o.l1_flux / cgs == pytest.approx(ha * (1 + n2 * (1 + 1 / lines.NII_RATIO)), rel=0.05)
+    assert o.l1_flux == pytest.approx(o.ha_flux + o.nii_flux)
+    assert o.ha_flux / cgs == pytest.approx(ha, rel=0.1)
+    assert o.l1_sigma == pytest.approx(s, rel=0.1)
+
+
+def test_aperture_correction_is_apcor_for_point_sources_and_grows_with_size():
+    assert lines.aperture_correction(0.0, "PSF", 3) == pytest.approx(lines.APCOR)
+    assert lines.aperture_correction(np.nan, "REX", 3) == pytest.approx(lines.APCOR)
+    halves = {r: np.clip(np.rint(2.5 + r / lines.PIX), 3, 10) for r in (0.2, 0.5, 1.0, 2.0)}
+    exp = [lines.aperture_correction(r, "EXP", h) for r, h in halves.items()]
+    assert np.all(np.diff(exp) > 0) and exp[0] > lines.APCOR
+    assert lines.aperture_correction(1.0, "DEV", 10) > lines.aperture_correction(1.0, "EXP", 10)
+
+
 def test_lines_single_line_uses_photz():
     r = lines.redshifts(np.array([1500.0]), np.array([9.0]), 1.5, 1.25, 1.1, 1.4)
     assert r["best_line"] == "Ha" and r["z_conf"] == "photz"

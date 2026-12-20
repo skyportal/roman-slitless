@@ -3,7 +3,7 @@
 Rows map to wavelength through each source's GDPS y(lambda), shifted by ROW_SHIFT rows: DESI
 Halpha+[NII] and [OIII] centroids in program 1042 (cal 1.2) put the GDPS rows that far red. Counts
 become f_lambda with the GDPS in-flight sensitivity. Flux is in 1e-19 erg/s/cm^2/A and is not
-corrected for the box's loss (lines.APCOR).
+corrected for the box's loss (lines.aperture_correction).
 """
 
 from __future__ import annotations
