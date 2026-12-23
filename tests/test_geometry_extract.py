@@ -1,10 +1,12 @@
 import dataclasses
 
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.ndimage import gaussian_filter1d
 
 import roman_slitless.extract as ex
+import roman_slitless.geometry as geometry
 import roman_slitless.pipeline as pl
 from roman_slitless.calib import ELEMENTS, edge_indices
 from roman_slitless.cutout import DO_NOT_USE, HOT, NO_GAIN_VALUE, OTHER_BAD_PIXEL, UNRELIABLE_SLOPE
@@ -122,6 +124,20 @@ def test_blurred_frame_is_not_called_doubled(monkeypatch):
     cut.sci = gaussian_filter1d(cut.sci, 1.6, axis=1)
     with pytest.raises(ValueError, match=r"blurred traces: \d+% of the peak 3 px .* reject_doubled=False"):
         pl.reduce_frame(cut, stars)
+
+
+@pytest.mark.parametrize("offsets, separate", [((5, -5, 7, -7, 9, -9), True), ((None,) * 6, False)])
+def test_second_peaks_are_judged_star_by_star(monkeypatch, frame, offsets, separate):
+    """Second images at a different offset for each star leave the stacked profile with one peak."""
+    u = np.arange(-geometry._DOUBLING_HALF, geometry._DOUBLING_HALF + 1)
+    core = np.exp(-0.5 * (u / 2.0) ** 2)
+    profs = [core if k is None else core + 0.5 * np.exp(-0.5 * (u - k) ** 2) for k in offsets]
+    stack = np.median(profs, axis=0)[geometry._DOUBLING_HALF:]
+    assert stack[2] > stack[3] == stack[3:].max()
+    star = iter(profs)
+    monkeypatch.setattr(geometry, "_star_cross_profile", lambda *a, **k: next(star))
+    d = doubling(frame[0], pd.DataFrame(dict(crowded=[False] * len(profs))), "PRISM")
+    assert d["second"] > 0.3 and d["separate"] is separate
 
 
 def test_doubled_frame_can_still_be_extracted_on_request(monkeypatch):

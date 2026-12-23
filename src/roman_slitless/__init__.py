@@ -6,7 +6,7 @@ from .l1 import L1File, l1_cutout
 from .pipeline import TargetResult, reduce_frame, reduce_target
 from .spectrum import FrameSpectrum, bin_rows, bin_wavelength, combine
 
-__version__ = "0.1.0.dev1"
+__version__ = "0.1.0.dev2"
 
 __all__ = [
     "DEFAULT_TIE", "ELEMENTS", "Cutout", "FluxTie", "FrameSpectrum", "L1File", "RowSolution", "TargetResult",

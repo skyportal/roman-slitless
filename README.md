@@ -312,6 +312,10 @@ The hand reduction (box extraction, trace offsets set by hand, GROUND absflux) t
   times the flux for an equal copy), one more than 21 px across (half the flux for an equal copy,
   which the 2MASS tie should absorb since the stars are halved too; not checked) and one below about 20% of the first (fluxes within 12%).
 - **Blurred frames.** The same test refuses a frame whose traces are wide, and the message says so.
+  Frames count as doubled when most stars show a second peak of their own, and as blurred
+  otherwise. Of 13 refused grism frames from programs 1022, 1033, 1048 and 1088, three are doubled
+  and ten blurred (0.20-0.38 of the peak); four more show no measurable star trace in their
+  central 2,000 rows.
   The 601 s prism frames of program 1028 on WFI09 at MJD 61349 have star profiles about 5 px wide
   across the dispersion (clean frames: 2 px), 35% of the peak 3 px out. Extracted with
   `reject_doubled=False`, three stars on one of them come out 3-15% brighter than on a clean

@@ -87,7 +87,8 @@ MIN_STARS = 10  # Gaia traces on the x plane needed to trust the pointing, a fra
 EDGE_STARS = 8  # stars on an edge plane used to shift the rows
 EDGE_RMS = 4.0  # rows; edge planes scattered more than this are blends, not pointing
 EDGE_SHIFT = 3.0  # rows of edge offset beyond which an absolute pointing is shifted
-POINTING = ("doubled star traces", "only ", "cal < 1.2 pointing")  # refusals the exposure's stars can settle
+# Refusals the exposure's stars can settle.
+POINTING = ("doubled star traces", "blurred star traces", "only ", "cal < 1.2 pointing")
 PX_DEG = 3600 / PIX  # pixels per degree of field angle
 PLANE_SPREAD = 0.06  # deg; pooled stars spread more than this both ways fit an x plane (one detector: 0.036)
 
@@ -126,6 +127,8 @@ def star_planes(cut: Cutout, prior, gaia: pd.DataFrame):
     try:
         t = star_traces(cut, x[ok], y[ok], "GRISM", gaia.mag.values[ok], prior=prior)
     except ValueError:
+        t = pd.DataFrame()
+    if t.empty:
         return None, dict(n=0, second=np.nan), no_stars()
     dbl = doubling(cut, t, "GRISM", per_star=True)
     el = ELEMENTS["GRISM"]
@@ -183,6 +186,17 @@ def pooled_pointing(parts) -> dict:
     sec = sec[np.isfinite(sec)]
     out["doubling"] = dict(n=len(sec), second=float(np.median(sec)) if len(sec) else np.nan)
     return out
+
+
+def doubled_reason(dbl: dict, own: dict, where: str = "") -> str:
+    """The refusal for a doubling ratio above DOUBLED. Pooled stars keep only their ratios, so the frame's
+    `own` test says whether the traces are doubled or blurred when it is above the limit as well."""
+    keep = "; --keep-doubled extracts it anyway"
+    if not own.get("second", np.nan) > DOUBLED:
+        return f"doubled or blurred star traces{where} ({dbl['second']:.2f} of peak beside the trace){keep}"
+    if own["separate"]:
+        return f"doubled star traces{where} (second image {dbl['second']:.2f} of peak){keep}"
+    return f"blurred star traces{where} ({dbl['second']:.2f} of peak beside the trace, no second image){keep}"
 
 
 def plane(c, xabs, yabs):
@@ -416,6 +430,7 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     geo, dbl, stars = planes or star_planes(cut, prior, near_polygon(gaia, poly))
     own = geo.n.get("dx", 0) if geo is not None else 0
     use_pooled = pooled is not None and own < MIN_STARS
+    own_dbl = dbl
     if use_pooled:
         coef = {k: np.array([pooled[k]["offset"], 0.0, 0.0]) for k in ("blue", "red")}
         summary = dict(pooled, wavelength_from="gdps", pointing_from=f"exposure ({own} own stars)")
@@ -430,7 +445,7 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
         return _empty(obs, cut.detector, why, summary, stars, own)
 
     if reject_doubled and dbl.get("second", np.nan) > DOUBLED:
-        return refuse(f"doubled star traces{where} (second image {dbl['second']:.2f} of peak)")
+        return refuse(doubled_reason(dbl, own_dbl, where))
     if nstar < MIN_STARS:
         return refuse(f"only {nstar} star traces{where} to check the pointing")
     if not prior.pointing.absolute and edge is None:

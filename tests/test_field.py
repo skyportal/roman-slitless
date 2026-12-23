@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -390,6 +392,28 @@ def test_pooled_pointing_fits_x_across_the_field_and_takes_edge_medians():
     assert p["red"]["n"] == 60 and p["red"]["offset"] == pytest.approx(5.0) and p["blue"]["offset"] == -2.0
     assert p["doubling"]["second"] == pytest.approx(0.1)
     assert extract.pooled_pointing([])["dx"]["n"] == 0
+
+
+def test_star_planes_without_any_star_trace(monkeypatch):
+    monkeypatch.setattr(extract, "star_traces", lambda *a, **k: pd.DataFrame())
+    cut = SimpleNamespace(world_to_pix=lambda ra, dec: (np.full(1, 10.0), np.full(1, 10.0)), sci=np.zeros((50, 50)))
+    geom, dbl, stars = extract.star_planes(cut, None, pd.DataFrame(dict(ra=[1.0], dec=[1.0], mag=[15.0])))
+    assert geom is None and dbl["n"] == 0 and len(stars["res"]) == 0
+
+
+def test_doubled_reason_tells_blurred_traces_from_a_second_image():
+    double = dict(n=5, second=0.6, separate=True)
+    blur = dict(n=5, second=0.35, separate=False)
+    pooled = dict(n=80, second=0.4)
+    assert extract.doubled_reason(double, double).startswith("doubled star traces (second image 0.60 of peak)")
+    assert extract.doubled_reason(blur, blur).startswith("blurred star traces (0.35 of peak")
+    why = extract.doubled_reason(pooled, blur, " in the exposure")
+    assert why.startswith("blurred star traces in the exposure (0.40")
+    # the frame's own stars are missing or pass, so they cannot say which it is
+    for own in (dict(n=0, second=np.nan), dict(n=2, second=0.1, separate=False)):
+        assert extract.doubled_reason(pooled, own).startswith("doubled or blurred star traces (0.40")
+    # a frame's own refusal is one its exposure's stars can settle
+    assert all(extract.doubled_reason(d, d).startswith(extract.POINTING) for d in (double, blur))
 
 
 def test_run_places_frames_short_of_stars_from_their_exposure(tmp_path, monkeypatch):
