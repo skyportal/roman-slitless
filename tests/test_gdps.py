@@ -8,6 +8,7 @@ import pytest
 import roman_slitless.pipeline as pl
 from roman_slitless import gdps
 from roman_slitless.calib import ELEMENTS, edge_indices, load_absflux
+from roman_slitless.cli import main
 from roman_slitless.cutout import Cutout
 from roman_slitless.extract import tie_2mass
 from roman_slitless.geometry import PRIOR_DX_SEARCH, Geometry, fit_geometry, star_traces
@@ -41,6 +42,59 @@ def test_trace_matches_upstream():
     x, y = m.trace(xf, yf, 11, [1.0, 1.5, 1.9], order="0")
     assert x[0] == pytest.approx([829.1458, 828.6851, 828.2775], abs=1e-3)
     assert y[0] == pytest.approx([173.3226, 191.2269, 206.9658], abs=1e-3)
+
+
+def test_field_to_sky_inverts_sky_to_field():
+    p = (*gdps.wfi_cen_pointing(*V1, VA), VA)
+    ra, dec = np.array([STAR[0], 14.9, 13.1]), np.array([STAR[1], -70.0, -70.6])
+    r, d = gdps.field_to_sky(*gdps.sky_to_field(ra, dec, *p), *p)
+    assert r == pytest.approx(ra, abs=1e-9) and d == pytest.approx(dec, abs=1e-9)
+
+
+@pytest.mark.parametrize("sca", [1, 6, 11, 18])
+def test_zeroth_source_inverts_the_forward_trace(sca):
+    m = gdps.optical_model("GRISM")
+    x, y = (a.ravel() for a in np.meshgrid([1.0, 2044.5, 4088.0], [1.0, 1200.0, 2400.0, 3000.0]))
+    xf, yf = m.zeroth_source(x, y, sca)
+    x0, y0 = m.trace(xf, yf, sca, [gdps.ZEROTH_UM], order="0")
+    assert x0[:, 0] == pytest.approx(x, abs=0.05) and y0[:, 0] == pytest.approx(y, abs=0.05)
+    # sources of the top rows are too far off the chip for the forward trace
+    assert np.isfinite(m.zeroth_source([2044.5], [4088.0], sca)).all()
+
+
+# r0108801001001011001_0007_wfi06_grism (cal 1.2.0) and measured centroids of three stars' zeroth orders in it.
+ZEROTH_META = dict(OBS_ID="r0108801001001011001_0007_wfi06_grism", FILTER="GRISM", DETECTOR="WFI06", CAL_VER="1.2.0",
+                   RA_V1=264.1597833623721, DEC_V1=72.5746115082678, PA_V3=235.90771693059676, APERTURE="WFI_CEN",
+                   APER_RA=264.05927651983325, APER_DEC=73.12054692004517, PA_APER=175.67172461855336,
+                   VA_SCALE=1.000012198745947)
+ZEROTH_SPOTS = [(4022.75, 2532.20, 264.941389, 73.297745), (1207.54, 2114.02, 264.640358, 73.306081),
+                (3306.20, 1257.14, 264.855672, 73.333712)]
+
+
+def test_zeroth_order_sky_finds_the_stars_of_a_1088_frame(monkeypatch):
+    monkeypatch.setattr("roman_slitless.l2.l2_meta", lambda obs: dict(ZEROTH_META, OBS_ID=obs))
+    x, y, ra, dec = np.array(ZEROTH_SPOTS).T
+    r, d = gdps.zeroth_order_sky(ZEROTH_META["OBS_ID"], x, y)
+    assert (np.hypot((r - ra) * np.cos(np.radians(dec)), d - dec) * 3600 < 1.0).all()
+    one = gdps.zeroth_order_sky(ZEROTH_META["OBS_ID"], x[0], y[0])
+    assert one == pytest.approx((r[0], d[0]), abs=1e-9)
+
+
+def test_zeroth_order_sky_refuses_the_prism():
+    e = np.zeros((1, 1))
+    cut = Cutout(e, e, e, 0, 0, 0.0, 0.0, dict(ZEROTH_META, FILTER="PRISM"))
+    with pytest.raises(ValueError, match="only the grism has a zeroth order"):
+        gdps.zeroth_order_sky(cut, 10, 10)
+
+
+def test_zeroth_command_lists_the_nearest_gaia_star_first(monkeypatch, capsys):
+    monkeypatch.setattr("roman_slitless.l2.l2_meta", lambda obs: dict(ZEROTH_META))
+    x, y, ra, dec = ZEROTH_SPOTS[0]
+    stars = pd.DataFrame(dict(id=[1, 2], ra=[ra, ra], dec=[dec + 4 / 3600, dec], mag=[15.0, 12.7]))
+    monkeypatch.setattr("roman_slitless.catalogs.gaia", lambda *a: stars)
+    main(["zeroth", "r0108801001001011001_0007_wfi06_grism", str(x), str(y)])
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("264.94") and out[2].split()[0] == "2"
 
 
 def test_pointing_from_meta():

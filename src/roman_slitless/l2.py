@@ -60,6 +60,19 @@ def _meta(node) -> dict:
     )
 
 
+def l2_meta(obs_id: str, f: RangeFile | None = None) -> dict:
+    """The exposure and pointing keywords of an L2 file (`Cutout.meta`), read without its pixels."""
+    import asdf
+    import roman_datamodels  # noqa: F401  (registers the Roman tags)
+
+    f = f or RangeFile(f"{obs_id}_cal.asdf")
+    head = _tree_with_wcs_blocks(f, read_tree(f), block_index(f.tail))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with asdf.open(io.BytesIO(head), lazy_load=True, memmap=False) as af:
+            return dict(OBS_ID=obs_id, **_meta(af.tree["roman"]))
+
+
 def l2_cutout(obs_id: str, ra: float, dec: float, half_x: int = 128, half_y: int | None = None,
               f: RangeFile | None = None) -> Cutout | None:
     """Box of (2 half_x + 1) x (2 half_y + 1) pixels around (ra, dec), or None if it is off the detector.

@@ -43,6 +43,9 @@ TRACE_OFFSET = {"PRISM": ((-38.05, 22.385, 5.984, 13.292, -17.632, 5.204),
 # shorter edge to edge than the stars' (about 1%), so the prism keeps edge-based wavelengths.
 MODEL_WAVELENGTHS = ("GRISM",)
 
+# um; a grism zeroth order is a compact spot at this end of the model's 35-row streak (14 frames of 1088 and 1033).
+ZEROTH_UM = 1.9177
+
 # SIAF WFI_CEN, in-flight 2026-10-13: V2Ref, V3Ref ["], V3IdlYAngle [deg].
 WFI_CEN = dict(v2_ref=1686.548, v3_ref=-1014.664, v3_idl_y_angle=-60.14113)
 
@@ -84,18 +87,30 @@ def wfi_cen_pointing(ra_v1: float, dec_v1: float, pa_v3: float, k: float) -> tup
     return float(ra), float(dec), float(np.degrees(np.arctan2(t @ e, t @ n)) % 360.0)
 
 
-def sky_to_field(ra, dec, ra0: float, dec0: float, pa0: float, k: float):
-    """Field-frame (FPA) position in deg: gnomonic about WFI_CEN, +y along +Y_idl, times 1/k."""
-    u = _unit(np.asarray(ra, float), np.asarray(dec, float)).reshape(3, -1)
+def _field_axes(ra0: float, dec0: float, pa0: float):
     p0 = _unit(ra0, dec0)
     n, e = _north_east(p0)
     pa = np.deg2rad(pa0)
     ty = np.cos(pa) * n + np.sin(pa) * e
     ty = ty - (ty @ p0) * p0
     ty /= np.linalg.norm(ty)
-    tx = np.cross(ty, p0)
+    return p0, np.cross(ty, p0), ty
+
+
+def sky_to_field(ra, dec, ra0: float, dec0: float, pa0: float, k: float):
+    """Field-frame (FPA) position in deg: gnomonic about WFI_CEN, +y along +Y_idl, times 1/k."""
+    u = _unit(np.asarray(ra, float), np.asarray(dec, float)).reshape(3, -1)
+    p0, tx, ty = _field_axes(ra0, dec0, pa0)
     w = p0 @ u
     return np.degrees((tx @ u) / w) / k, np.degrees((ty @ u) / w) / k
+
+
+def field_to_sky(xf, yf, ra0: float, dec0: float, pa0: float, k: float):
+    """RA, Dec (deg) of field-frame positions: the inverse of `sky_to_field`."""
+    p0, tx, ty = _field_axes(ra0, dec0, pa0)
+    a, b = np.deg2rad(np.atleast_1d(xf) * k), np.deg2rad(np.atleast_1d(yf) * k)
+    u = p0[:, None] + tx[:, None] * a + ty[:, None] * b
+    return np.degrees(np.arctan2(u[1], u[0])) % 360.0, np.degrees(np.arcsin(u[2] / np.linalg.norm(u, axis=0)))
 
 
 @dataclass(frozen=True)
@@ -194,6 +209,13 @@ class OpticalModel:
         xf0, yf0 = np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float))
         # The source goes to the detector and back, as in GDPS, so it is placed with the inverse distortion.
         xf, yf = self.sca_to_fpa(*self.fpa_to_sca(xf0, yf0, sca), sca)
+        x, y = self._disperse(xf, yf, sca, wl_um, order)
+        if self.offset is not None and order == "1":
+            t = np.column_stack([np.ones_like(xf0), xf0, yf0, xf0 ** 2, xf0 * yf0, yf0 ** 2])
+            x, y = x + (t @ np.asarray(self.offset[0]))[:, None], y + (t @ np.asarray(self.offset[1]))[:, None]
+        return x, y
+
+    def _disperse(self, xf, yf, sca: int, wl_um, order: str):
         c = self.orders[order]
         xm, ym = polyval2d(xf, yf, c["xmap_ij_coeff"]), polyval2d(xf, yf, c["ymap_ij_coeff"])
         crv = polyval2d(xf, yf, np.moveaxis(c["crv_ijk_coeff"], 0, 2))
@@ -202,11 +224,32 @@ class OpticalModel:
         a = wl - self.wl_reference if self.wl_transform == "linear" else np.log10(wl / self.wl_reference)
         dy = np.einsum("li,in->nl", a[:, None] ** np.arange(ids.shape[0]), ids)
         dx = np.einsum("nli,in->nl", dy[:, :, None] ** np.arange(crv.shape[0]), crv)
-        x, y = self.mpa_to_sca(xm[:, None] + dx, ym[:, None] + dy, sca)
-        if self.offset is not None and order == "1":
-            t = np.column_stack([np.ones_like(xf0), xf0, yf0, xf0 ** 2, xf0 * yf0, yf0 ** 2])
-            x, y = x + (t @ np.asarray(self.offset[0]))[:, None], y + (t @ np.asarray(self.offset[1]))[:, None]
-        return x, y
+        return self.mpa_to_sca(xm[:, None] + dx, ym[:, None] + dy, sca)
+
+    def zeroth_source(self, xs, ys, sca: int):
+        """FPA position (deg) of the sources whose zeroth orders fall at detector pixels (xs, ys), 1-based.
+
+        Newton's method on the forward map. It leaves out the source's own trip to the detector and back (about
+        0.01 px), whose distortion stops 1000 px off the chip: a zeroth order lies about 1500 rows below its source.
+        """
+        xs, ys = np.atleast_1d(np.asarray(xs, float)), np.atleast_1d(np.asarray(ys, float))
+        xf, yf = (np.full(xs.shape, float(v)) for v in self.sca_to_fpa(*self.crpix, sca))
+        h = 1e-4  # deg
+
+        def at(a, b):
+            x, y = self._disperse(a, b, sca, ZEROTH_UM, "0")
+            return x[:, 0], y[:, 0]
+
+        for _ in range(12):
+            x, y = at(xf, yf)
+            (xa, ya), (xb, yb) = at(xf + h, yf), at(xf, yf + h)
+            j11, j12, j21, j22 = (xa - x) / h, (xb - x) / h, (ya - y) / h, (yb - y) / h
+            det = j11 * j22 - j12 * j21
+            rx, ry = xs - x, ys - y
+            xf, yf = xf + (j22 * rx - j12 * ry) / det, yf + (j11 * ry - j21 * rx) / det
+        x, y = at(xf, yf)
+        ok = np.hypot(x - xs, y - ys) < 1e-3
+        return np.where(ok, xf, np.nan), np.where(ok, yf, np.nan)
 
 
 @lru_cache(maxsize=2)
@@ -270,6 +313,28 @@ def predict_sky(ra, dec, pointing: Pointing, detector: str, element: str = "GRIS
     dy = y - ym[:, None]
     tilt = (dy * (x - xm[:, None])).sum(1) / (dy ** 2).sum(1)
     return dict(x_blue=x[:, 0], y_blue=y[:, 0], x_red=x[:, -1], y_red=y[:, -1], x_mid=xm, y_mid=ym, tilt=tilt)
+
+
+def zeroth_order_sky(exposure, x, y):
+    """RA, Dec (deg) of the source whose grism zeroth order falls at pixel (x, y) of an L2 exposure.
+
+    exposure: an obs_id, whose header is read from MAST, or a Cutout. x, y: 0-based pixels of the whole detector
+    (a cutout's own pixels plus its x0, y0), scalars or arrays. The exposure's pointing sets the accuracy, which
+    was 0.5 to 2.5 arcsec on 14 frames of 1088 and 1033. The prism has no zeroth order.
+    """
+    if isinstance(exposure, str):
+        from .l2 import l2_meta
+
+        meta = l2_meta(exposure)
+    else:
+        meta = exposure.meta
+    if str(meta["FILTER"]).upper() != "GRISM":
+        raise ValueError(f"{meta.get('OBS_ID')} is a {meta['FILTER']} exposure; only the grism has a zeroth order")
+    p = Pointing.from_meta(meta)
+    sca = int(str(meta["DETECTOR"]).upper().removeprefix("WFI"))
+    xf, yf = optical_model("GRISM").zeroth_source(np.asarray(x, float) + 1.0, np.asarray(y, float) + 1.0, sca)
+    ra, dec = field_to_sky(xf, yf, p.ra, p.dec, p.pa, p.k)
+    return (float(ra[0]), float(dec[0])) if np.ndim(x) == 0 else (ra, dec)
 
 
 @dataclass

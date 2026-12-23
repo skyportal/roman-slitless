@@ -73,6 +73,27 @@ exposure's outcome on stderr as it goes; `verbose=False` turns that off, and a p
 configures `logging` itself gets the same messages from the `roman_slitless` logger. An exposure
 that gives no spectrum is left out of the combined one, and `res.failed` says why.
 
+### Which source made a zeroth order
+
+A bright source leaves a compact zeroth order on grism exposures, about 1500 rows below its own
+position, where it can pass for an emission line in another source's spectrum. From the pixel of
+such a spot, `zeroth` gives the sky position of its source and the Gaia stars within 5″ of it:
+
+```bash
+uv run roman-slitless zeroth r0108801001001011001_0007_wfi06_grism 3559 2575
+```
+
+```python
+from roman_slitless import zeroth_order_sky
+
+ra, dec = zeroth_order_sky("r0108801001001011001_0007_wfi06_grism", 3559, 2575)
+```
+
+x and y are 0-based pixels of the whole detector, as in the L2 `data` array (DS9 counts from 1).
+In `res.frames[i].rows`, `row` is y and `xc` is x. On 14 exposures of programs 1088 and 1033, all 97
+zeroth orders measured came back to the right Gaia star, 0.5″ to 2.5″ away; the offset is the
+exposure's pointing error and is the same for all its stars to 0.15″. The prism has no zeroth order.
+
 ## Method
 
 For each exposure:

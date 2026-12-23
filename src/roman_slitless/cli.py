@@ -29,6 +29,23 @@ def _cutout(a):
     print(f"{a.output}: {cut.sci.shape[0]} x {cut.sci.shape[1]} px, {cut.meta['NBYTES'] / 1e6:.1f} MB read")
 
 
+def _zeroth(a):
+    import numpy as np
+
+    from . import catalogs
+    from .gdps import zeroth_order_sky
+
+    ra, dec = zeroth_order_sky(a.obs_id, a.x, a.y)
+    if not np.isfinite(ra):
+        sys.exit(f"the optical model has no source for a zeroth order at ({a.x:g}, {a.y:g})")
+    print(f"{ra:.6f} {dec:+.6f}")
+    g = catalogs.gaia(ra, dec, a.radius / 3600)
+    g["sep_arcsec"] = np.hypot((g.ra - ra) * np.cos(np.radians(dec)), g.dec - dec) * 3600
+    cols = ["id", "ra", "dec", "mag", "sep_arcsec"]
+    print(g.sort_values("sep_arcsec")[cols].round(5).to_string(index=False) if len(g)
+          else f"no Gaia star (G < 20) within {a.radius:g} arcsec")
+
+
 def _extract(a):
     from .cutout import Cutout
     from .pipeline import reduce_target
@@ -113,6 +130,13 @@ def main(argv=None):
     s.add_argument("--half-x", type=int, default=4096)
     s.add_argument("--half-y", type=int, default=600)
     s.set_defaults(func=_cutout)
+
+    s = sub.add_parser("zeroth", help="sky position of the source whose grism zeroth order falls at a pixel")
+    s.add_argument("obs_id")
+    s.add_argument("x", type=float, help="0-based detector pixel")
+    s.add_argument("y", type=float)
+    s.add_argument("--radius", type=float, default=5.0, help="arcsec, for the Gaia stars listed")
+    s.set_defaults(func=_zeroth)
 
     s = sub.add_parser("extract", help="extract the spectrum of a point source")
     s.add_argument("ra", type=float)
