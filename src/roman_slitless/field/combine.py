@@ -9,6 +9,7 @@ corrected for the box's loss (lines.aperture_correction).
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +80,15 @@ def _frame_files(field: Path) -> list[Path]:
     return [f for f in sorted((Path(field) / "frames").glob("*.npz")) if not f.name.endswith(".part.npz")]
 
 
+def _nothing_to_combine(field: Path, nframes: int, refused: dict) -> str:
+    if not nframes:
+        return f"{Path(field) / 'frames'} has no frames; run `roman-slitless field extract` first"
+    why = [f"{n} refused: {r}" for r, n in Counter(refused.values()).most_common()]
+    if nframes > len(refused):
+        why.append(f"{nframes - len(refused)} without a source")
+    return f"none of the {nframes} frames in {field} has a spectrum to combine ({'; '.join(why)})"
+
+
 def _chunks(ids, nspec, grid, max_gb: float) -> list[np.ndarray]:
     """Consecutive runs of ids whose per-frame spectra fit in max_gb at once."""
     size = nspec * len(grid) * 25.0  # float64 flux, error and overlap plus a flag per grid point
@@ -100,6 +110,8 @@ def combine(field: Path, row_shift: float = ROW_SHIFT, grid=GRID, max_gb: float 
             for sid in z["table"]["id"]:
                 nspec[int(sid)] = nspec.get(int(sid), 0) + 1
         files.append(f)
+    if not nspec:
+        raise ValueError(_nothing_to_combine(field, len(files) + len(refused), refused))
     ids = np.array(sorted(nspec), dtype=np.int64)
     n = len(grid)
     out = dict(id=ids, grid=grid, flux=np.full((len(ids), n), np.nan, np.float32),

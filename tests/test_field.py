@@ -454,6 +454,21 @@ def test_run_places_frames_short_of_stars_from_their_exposure(tmp_path, monkeypa
     assert calls[-1][1]["dx"]["n"] == 23
 
 
+@pytest.mark.parametrize("reasons, message", [
+    ([], "no frames; run `roman-slitless field extract` first"),
+    (["blurred traces", "doubled traces", "blurred traces"],
+     "none of the 3 frames .* \\(2 refused: blurred traces; 1 refused: doubled traces\\)"),
+    (["blurred traces", ""], "none of the 2 frames .* \\(1 refused: blurred traces; 1 without a source\\)"),
+])
+def test_combine_says_why_there_is_nothing_to_combine(tmp_path, reasons, message):
+    (tmp_path / "frames").mkdir()
+    for i, r in enumerate(reasons):
+        np.savez(tmp_path / "frames" / f"f{i}.npz", **extract._empty(f"f{i}", "WFI01", r))
+    with pytest.raises(ValueError, match=message):
+        combine.run(tmp_path)
+    assert not (tmp_path / "spectra.npz").exists()
+
+
 def test_run_refuses_an_exposure_with_no_catalogued_source_without_reading_it(tmp_path, monkeypatch):
     obs = [f"r0104701001001001001_0001_wfi{d:02d}_grism" for d in (1, 2)]
     obs += [f"r0104701004001012001_0001_wfi{d:02d}_grism" for d in (1, 2)]
