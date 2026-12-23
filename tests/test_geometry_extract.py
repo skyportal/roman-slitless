@@ -2,6 +2,7 @@ import dataclasses
 
 import numpy as np
 import pytest
+from scipy.ndimage import gaussian_filter1d
 
 import roman_slitless.extract as ex
 import roman_slitless.pipeline as pl
@@ -111,6 +112,15 @@ def test_doubled_frame_fails_with_a_clear_message(monkeypatch):
     _flat_tables(monkeypatch)
     cut, stars = _doubled(r=0.4, shift=(0, 5))
     with pytest.raises(ValueError, match=r"doubled traces: a second image \+5 px .* about 40%"):
+        pl.reduce_frame(cut, stars)
+
+
+def test_blurred_frame_is_not_called_doubled(monkeypatch):
+    """Wide traces with no second peak, like the 601 s prism frames of program 1028."""
+    _flat_tables(monkeypatch)
+    cut, stars = prism_frame(sn_amp=1.0)
+    cut.sci = gaussian_filter1d(cut.sci, 1.6, axis=1)
+    with pytest.raises(ValueError, match=r"blurred traces: \d+% of the peak 3 px .* reject_doubled=False"):
         pl.reduce_frame(cut, stars)
 
 

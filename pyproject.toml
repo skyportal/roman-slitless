@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "roman-slitless"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "Point-source extraction from Roman WFI prism and grism exposures, read straight from MAST"
 readme = "README.md"
 license = "GPL-3.0-or-later"

@@ -81,7 +81,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     trace_shift: x offset (px) of the trace from the star-plane prediction; None fits it from
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
-    reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
+    reject_doubled: refuse a frame whose star traces show a second image or are blurred (`geometry.doubling`).
     gdps: place traces from the exposure pointing with the SSC optical models and search narrow
     windows about them (`gdps.trace_prior`); grism wavelengths then come from the model's
     dispersion (`gdps.wavelength_solution`), prism ones from the edges. Frames where that finds
@@ -95,9 +95,16 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
                                               gdps)
     dbl = doubling(cut, traces, el.name)
     if reject_doubled and dbl["second"] > DOUBLED:
+        keep = "; reject_doubled=False (--keep-doubled) extracts it anyway"
+        if not dbl["separate"]:
+            raise ValueError(
+                f"blurred traces: {dbl['second']:.0%} of the peak {abs(dbl['offset'])} px across the dispersion "
+                f"(median of {dbl['n']} stars), with no separate second image{keep}, at lower spectral resolution"
+            )
         raise ValueError(
             f"doubled traces: a second image {dbl['offset']:+d} px across the dispersion at about "
-            f"{dbl['second']:.0%} of the first (median of {dbl['n']} stars), from a pointing jump during the exposure"
+            f"{dbl['second']:.0%} of the first (median of {dbl['n']} stars), from a pointing jump during the "
+            f"exposure{keep}"
         )
     geom = fit_geometry(traces, el.name, det, prior=prior)
     profile = cross_profile(cut, traces)

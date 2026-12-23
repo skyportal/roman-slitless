@@ -198,11 +198,14 @@ def doubling(cut: Cutout, traces: pd.DataFrame, element: str | None = None, per_
 
     `second` is the median over uncrowded stars of each profile's highest point 3-21 px from the
     trace, relative to its peak; `offset` is where the stacked profile peaks in that range and
-    `width` the median rms width of the central +-6 px. A copy along the dispersion, or one under
-    3 px across it, does not show here. per_star adds `seconds`, each star's value.
+    `width` the median rms width of the central +-6 px. `separate` says the stack rises again
+    there; when it only falls away from the trace, a high `second` means blurred traces. A copy
+    along the dispersion, or one under 3 px across it, does not show here. per_star adds
+    `seconds`, each star's value.
     """
     el = ELEMENTS[(element or cut.element).upper()]
-    out = dict(n=0, second=np.nan, offset=None, width=np.nan, **({"seconds": np.zeros(0)} if per_star else {}))
+    out = dict(n=0, second=np.nan, offset=None, width=np.nan, separate=False,
+               **({"seconds": np.zeros(0)} if per_star else {}))
     if traces.empty:
         return out
     d = np.where(cut.good(), cut.sci, np.nan)
@@ -217,8 +220,10 @@ def doubling(cut: Cutout, traces: pd.DataFrame, element: str | None = None, per_
     width = np.sqrt((core * (u - mu[:, None]) ** 2).sum(1) / core.sum(1))
     stack = np.nanmedian(profs, axis=0)
     seconds = np.nanmax(profs[:, side], axis=1)
-    out = dict(n=len(profs), second=float(np.nanmedian(seconds)), offset=int(u[side][np.nanargmax(stack[side])]),
-               width=float(np.nanmedian(width)))
+    offset = int(u[side][np.nanargmax(stack[side])])
+    peak = _DOUBLING_HALF + offset
+    out = dict(n=len(profs), second=float(np.nanmedian(seconds)), offset=offset, width=float(np.nanmedian(width)),
+               separate=bool(stack[peak] > stack[peak - np.sign(offset)]))
     return dict(out, seconds=seconds) if per_star else out
 
 

@@ -18,6 +18,13 @@ conda activate roman-slitless                 # or: source roman-slitless-env/bi
 pip install "roman-slitless[roman,plot] @ git+https://github.com/skyportal/roman-slitless"
 ```
 
+To update an existing install, replace the package. A plain `pip install` or `pip install -U`
+keeps the installed copy whenever the version number is the same:
+
+```bash
+pip install --force-reinstall --no-deps "roman-slitless[roman,plot] @ git+https://github.com/skyportal/roman-slitless"
+```
+
 To work on the code, clone it and install it editable:
 
 ```bash
@@ -75,7 +82,8 @@ For each exposure:
    and half-plateau blue and red edge rows are fitted as planes in detector (x, y). The planes
    are measured relative to the WCS positions, so a WCS offset common to the frame cancels. A
    frame whose stars show a second image across the dispersion (a pointing jump during the
-   exposure) is refused here; `reject_doubled=False` (`--keep-doubled`) extracts it anyway.
+   exposure) or blurred traces is refused here; `reject_doubled=False` (`--keep-doubled`)
+   extracts it anyway.
    Traces are first placed from the exposure pointing with the SSC optical models (see
    [GDPS trace model](#gdps-trace-model) and [Prism trace model](#prism-trace-model)), and the
    stars are searched within ±20 px of that and over its predicted edges ±60 rows. The planes
@@ -303,6 +311,12 @@ The hand reduction (box extraction, trace offsets set by hand, GROUND absflux) t
   the dispersion at 40% or more of the first image. It misses a copy along the dispersion (1.18
   times the flux for an equal copy), one more than 21 px across (half the flux for an equal copy,
   which the 2MASS tie should absorb since the stars are halved too; not checked) and one below about 20% of the first (fluxes within 12%).
+- **Blurred frames.** The same test refuses a frame whose traces are wide, and the message says so.
+  The 601 s prism frames of program 1028 on WFI09 at MJD 61349 have star profiles about 5 px wide
+  across the dispersion (clean frames: 2 px), 35% of the peak 3 px out. Extracted with
+  `reject_doubled=False`, three stars on one of them come out 3-15% brighter than on a clean
+  frame. On another, where only three stars place the traces, two of three bright stars come out
+  with no flux, so check each frame's `trace_snr` before using the combined spectrum.
 - **WCS.** Exposures from the 1022 visit at MJD 61304.4 have an L2 WCS off by about 195″. The
   target then lands on the wrong pixels, and nothing here detects it.
 - **L1 ramps.** `l1.py` and `ramp.py` read and fit raw ramps, but `reduce_target` uses L2 only.

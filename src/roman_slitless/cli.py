@@ -125,7 +125,7 @@ def main(argv=None):
     s.add_argument("--tmass", help="2MASS CSV (ra, dec, j_m, h_m, ph_qual) instead of querying IRSA")
     s.add_argument("--no-host", action="store_true", help="fit a linear background only")
     s.add_argument("--trace-shift", type=float, help="trace x offset (px) from the star-plane prediction")
-    s.add_argument("--keep-doubled", action="store_true", help="extract frames whose star traces look doubled")
+    s.add_argument("--keep-doubled", action="store_true", help="extract frames with doubled or blurred star traces")
     s.add_argument("--gdps", action=argparse.BooleanOptionalAction, default=True,
                    help="place traces from the pointing with the SSC optical models, and grism wavelengths "
                         "from the GDPS model (--no-gdps: wide search and edge-based wavelengths)")
@@ -159,7 +159,7 @@ def main(argv=None):
     f.add_argument("--obs-id", nargs="+", help="only these frames")
     f.add_argument("--fits-dir", help="read <obs_id>.fits from here when present instead of MAST")
     f.add_argument("--overwrite", action="store_true")
-    f.add_argument("--keep-doubled", action="store_true", help="extract frames whose star traces look doubled")
+    f.add_argument("--keep-doubled", action="store_true", help="extract frames with doubled or blurred star traces")
     f.add_argument("--keep-going", action="store_true", help="record a failed frame as refused and continue")
     f = fs.add_parser("combine", help="spectra.npz: per-source f_lambda combined over frames")
     f.add_argument("field")
