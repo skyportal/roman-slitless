@@ -285,8 +285,9 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
 
 def _reduce_target(ra, dec, elements, obs_ids, host, bin_nm, workers, cutouts, stars, tmass, trace_shift,
                    reject_doubled, gdps, light_offset) -> TargetResult:
-    from . import catalogs
+    from . import __version__, catalogs
 
+    log.info("roman-slitless %s", __version__)
     res = TargetResult(ra, dec)
     if cutouts is None:
         from .l2 import l2_cutout
@@ -297,10 +298,15 @@ def _reduce_target(ra, dec, elements, obs_ids, host, bin_nm, workers, cutouts, s
         names = list(exps.obs_id)
         if obs_ids:
             # obs_ids MAST's search does not list yet (files already on the public S3 bucket) are read
-            # all the same: retrieve_product serves them, and l2_cutout drops any that miss the target
-            names = [o for o in names if o in set(obs_ids)] + [o for o in obs_ids if o not in set(names)]
+            # all the same: retrieve_product serves them
+            unlisted = [o for o in obs_ids if o not in set(names)]
+            names = [o for o in names if o in set(obs_ids)] + unlisted
+            if unlisted:
+                log.info("MAST's search does not list %d of the exposures in obs_ids here; reading them by name",
+                         len(unlisted))
         if not names:
-            log.warning("no L2 %s exposure covers %.6f %+.6f", "/".join(elements), ra, dec)
+            log.warning("MAST's search lists no L2 %s exposure covering %.6f %+.6f; it can miss public files, "
+                        "which obs_ids reads by name", "/".join(elements), ra, dec)
         else:
             log.info("reading %d exposures from MAST (about 1 min each, %d at a time)", len(names), workers)
 
@@ -312,6 +318,10 @@ def _reduce_target(ra, dec, elements, obs_ids, host, bin_nm, workers, cutouts, s
             except Exception as ex:  # one bad file should not stop the rest
                 res.failed[obs] = f"cutout: {ex}"
                 log.warning("%s: no cutout: %s", obs, ex)
+                return None
+            if cut is None:
+                res.failed[obs] = "cutout: the target is off this detector"
+                log.warning("%s: the target is off this detector", obs)
                 return None
             log.info("%s: read in %.0f s", obs, time.monotonic() - t0)
             return cut

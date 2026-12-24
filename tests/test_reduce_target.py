@@ -7,6 +7,7 @@ import pytest
 
 import roman_slitless.extract as ex
 import roman_slitless.pipeline as pl
+from roman_slitless import __version__
 from roman_slitless.calib import RowSolution
 
 from .synth import flat_absflux, prism_frame
@@ -40,6 +41,29 @@ def test_reduce_target_reports_each_frame(flat, monkeypatch, capsys):
     assert "empty: not extracted" in err and "PRISM: 1 frames combined" in err
     lg = logging.getLogger("roman_slitless")
     assert lg.level == logging.NOTSET and not lg.handlers
+
+
+def test_named_exposures_are_all_accounted_for(flat, monkeypatch, capsys):
+    """An exposure MAST's search omits is read by name; one that misses the target is in `failed`."""
+    as_in_a_notebook(monkeypatch)
+    cut, stars = prism_frame(sn_amp=1.0)
+    monkeypatch.setattr("roman_slitless.mast.find_exposures",
+                        lambda *a, **k: pd.DataFrame(dict(obs_id=["listed_prism", "other_prism"])))
+    monkeypatch.setattr("roman_slitless.l2.l2_cutout", lambda obs, *a, **k: None if obs == "off_prism" else
+                        dataclasses.replace(cut, meta={**cut.meta, "OBS_ID": obs}))
+    res = pl.reduce_target(0.0, 0.0, elements=["PRISM"], obs_ids=["listed_prism", "unlisted_prism", "off_prism"],
+                           stars=stars, tmass=pd.DataFrame(), host=None, gdps=False)
+    err = capsys.readouterr().err
+    assert [f.meta["obs_id"] for f in res.frames] == ["listed_prism", "unlisted_prism"]
+    assert res.failed == {"off_prism": "cutout: the target is off this detector"}
+    assert f"roman-slitless {__version__}" in err and "does not list 2 of the exposures" in err
+
+
+def test_empty_search_points_to_obs_ids(monkeypatch, capsys):
+    as_in_a_notebook(monkeypatch)
+    monkeypatch.setattr("roman_slitless.mast.find_exposures", lambda *a, **k: pd.DataFrame(dict(obs_id=[])))
+    res = pl.reduce_target(0.0, 0.0, elements=["PRISM"], stars=pd.DataFrame(), tmass=pd.DataFrame(), host=None)
+    assert not res.frames and "obs_ids reads by name" in capsys.readouterr().err
 
 
 def test_reduce_target_is_quiet_when_asked(flat, monkeypatch, capsys):

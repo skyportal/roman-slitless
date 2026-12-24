@@ -73,6 +73,10 @@ exposure's outcome on stderr as it goes; `verbose=False` turns that off, and a p
 configures `logging` itself gets the same messages from the `roman_slitless` logger. An exposure
 that gives no spectrum is left out of the combined one, and `res.failed` says why.
 
+MAST's search can miss public exposures: in December 2026 it listed none of program 1084's prism
+data. `obs_ids=["r0108414002001001004_0002_wfi07_prism", ...]` (`--obs-id`) reads exposures by name,
+listed or not, and only those.
+
 ### Which source made a zeroth order
 
 A bright source leaves a compact zeroth order on grism exposures, about 1500 rows below its own
