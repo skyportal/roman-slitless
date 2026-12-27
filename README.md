@@ -133,8 +133,18 @@ For each exposure:
    compares synthetic J and H of 2MASS stars' traces in the same frame with their catalogue
    magnitudes, applied as a factor linear in wavelength. Raw CRDS fluxes are 0.4–0.7 mag faint.
    Frames with no usable 2MASS star take the typical offsets in `calib.DEFAULT_TIE`.
-6. **Host.** With `host="legacy"`, a Legacy Surveys DR9 z-band cutout is resampled onto the
-   Roman grid and summed along detector y. The result is the host's cross-dispersion profile.
+6. **Host.** Up to four Roman direct images of the position are resampled onto the slitless grid and
+   summed along detector y, with the target's own light (3 px) replaced by its surroundings. The
+   median is the host's cross-dispersion profile. When no band of rows detects the target's own
+   trace, host and target together place it, up to 1.5 px from the prediction. Positions without
+   a Roman image use the Legacy Surveys DR9 z-band cutout (`host="legacy"` always does). Its
+   resolution is about 10 Roman pixels, so a sharp host or neighbour within that distance makes
+   the target's spectrum negative.
+7. **Detection.** The same fit is repeated with a second source at 16 positions 4–11 px beside the
+   target, where it should find nothing. `trace_snr` over the rms of those S/N values is
+   `detection`; `TargetResult.detection` combines a visit's frames. Below 5 the spectrum may be host
+   residuals and a warning says so: on 12 supernovae, four of the nine visits at 3–5 came out 1.7
+   to 3 times brighter than imaging in at least one band.
 
 ## GDPS trace model
 
@@ -321,7 +331,8 @@ The hand reduction (box extraction, trace offsets set by hand, GROUND absflux) t
 ## Limitations
 
 - **Targets fainter than their host.** The trace centre then has to come from imaging, because
-  the fit follows the host. Pass `trace_shift` (px) or a position measured on Roman imaging.
+  the fit follows the host. A Roman host profile supplies it; with `host="legacy"`, pass
+  `trace_shift` (px) or a position measured on Roman imaging.
   SN 2026aaqg needed a per-frame SN offset measured on F146, plus the profile of a star 7″ away.
   With one offset for all six frames the red half of its spectrum is lost.
 - **Host profiles are one-dimensional and grey.** The z-band profile does not change with
@@ -345,7 +356,11 @@ The hand reduction (box extraction, trace offsets set by hand, GROUND absflux) t
   across the dispersion (clean frames: 2 px), 35% of the peak 3 px out. Extracted with
   `reject_doubled=False`, three stars on one of them come out 3-15% brighter than on a clean
   frame. On another, where only three stars place the traces, two of three bright stars come out
-  with no flux, so check each frame's `trace_snr` before using the combined spectrum.
+  with no flux, so check each frame's `detection` before using the combined spectrum.
+- **Neighbours along the dispersion.** Light from another source's trace that lands on the target's
+  own trace counts as the target's, and `detection` does not see it. For 2026amvp the grism gives
+  5–13 µJy at 1.0–1.4 µm (`detection` 8.4) where an image a day earlier has 0.1 µJy and the prism
+  nothing. Compare a spectrum with imaging or with the other element before trusting it.
 - **WCS.** Exposures from the 1022 visit at MJD 61304.4 have an L2 WCS off by about 195″. The
   target then lands on the wrong pixels, and nothing here detects it.
 - **L1 ramps.** `l1.py` and `ramp.py` read and fit raw ramps, but `reduce_target` uses L2 only.

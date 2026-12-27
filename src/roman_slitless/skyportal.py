@@ -46,7 +46,7 @@ def spectrum_payload(obj_id: str, binned: pd.DataFrame, frames: list[FrameSpectr
         altdata=dict(
             element=element,
             exposures=[{k: f.meta.get(k) for k in ("obs_id", "detector", "mjd_mid", "exptime", "wavelength_from",
-                                                     "trace_shift", "trace_snr")} | {"tie": f.meta.get("tie")}
+                                                     "trace_shift", "trace_snr", "detection", "host", "tie")}
                        for f in frames],
         ),
     ))
@@ -64,6 +64,7 @@ def analysis_results(result) -> dict:
             obs_ids=[f.meta["obs_id"] for f in fr],
             wavelength_nm=[float(good.wavelength_nm.min()), float(good.wavelength_nm.max())] if len(good) else None,
             median_snr_per_bin=float(np.median(snr)) if len(good) else None,
+            detection=result.detection.get(el),
             synth_J=[f.synth_mag("J") for f in fr],
             synth_H=[f.synth_mag("H") for f in fr],
         )

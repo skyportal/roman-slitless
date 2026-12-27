@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from roman_slitless import catalogs
+from roman_slitless import catalogs, mast
 
 
 class _Resp:
@@ -40,3 +40,42 @@ def test_tap_gives_up_and_does_not_retry_4xx(monkeypatch):
     with pytest.raises(requests.HTTPError):
         catalogs._tap_csv("u", "q")
     assert len(calls) == 1
+
+
+def test_the_mast_search_is_repeated_after_a_5xx_or_a_dropped_answer(monkeypatch):
+    def http(code):
+        r = requests.Response()
+        r.status_code = code
+        return r
+
+    calls = []
+    seq = [http(504), requests.exceptions.ChunkedEncodingError("ended prematurely"), http(400), http(200)]
+
+    def post(*a, **k):
+        calls.append(1)
+        v = seq.pop(0)
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+    monkeypatch.setattr(mast.requests, "post", post)
+    monkeypatch.setattr(mast.time, "sleep", lambda s: None)
+    with pytest.raises(requests.HTTPError, match="400"):
+        mast.tap("q")
+    assert len(calls) == 3
+
+
+def test_the_filters_are_picked_after_the_search(monkeypatch):
+    import pandas as pd
+
+    square = "POLYGON ICRS 9.9 19.9 10.1 19.9 10.1 20.1 9.9 20.1"
+    away = "POLYGON ICRS 10.1 19.9 10.3 19.9 10.3 20.1 10.1 20.1"
+    asked = []
+    rows = pd.DataFrame(dict(obs_id=[f"r0104301001001006001_000{k}_wfi03_x" for k in range(4)],
+                             filters=["F129", "F158", "F129", "F129"], t_min=[3.0, 2.0, 1.0, 0.0],
+                             t_exptime=100.0, s_region=[square, square, square, away]))
+    monkeypatch.setattr(mast, "tap", lambda q: asked.append(q) or rows)
+    assert list(mast.find_exposures(10.0, 20.0, elements=("F129",)).t_min) == [1.0, 3.0]
+    assert list(mast.find_exposures(10.0, 20.0, elements=("F129", "F158")).t_min) == [1.0, 2.0, 3.0]
+    assert mast.find_exposures(10.0, 20.0, elements=("F062",)).empty
+    assert not any("F129" in q for q in asked)

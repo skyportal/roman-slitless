@@ -8,6 +8,7 @@ a few rows of a 200 MB file.
 from __future__ import annotations
 
 import io
+import logging
 import threading
 import time
 
@@ -19,6 +20,8 @@ TAP = "https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync"
 RETRIEVE = "https://mast.stsci.edu/search/roman/api/v0.1/retrieve_product"
 SLITLESS = ("PRISM", "GRISM")
 
+log = logging.getLogger(__name__)
+
 _local = threading.local()
 
 
@@ -28,13 +31,23 @@ def _session() -> requests.Session:
     return _local.session
 
 
-def tap(query: str, maxrec: int = 500000) -> pd.DataFrame:
-    """Run ADQL on MAST's CAOM TAP service."""
+def tap(query: str, maxrec: int = 500000, tries: int = 5, wait: float = 10.0) -> pd.DataFrame:
+    """Run ADQL on MAST's CAOM TAP service, again after a dropped connection or a 5xx answer."""
     from astropy.io.votable import parse_single_table
 
     # Without MAXREC the service truncates and reports QUERY_STATUS=OVERFLOW.
-    r = requests.post(TAP, data={"LANG": "ADQL", "MAXREC": str(maxrec), "QUERY": query}, timeout=600)
-    r.raise_for_status()
+    data = {"LANG": "ADQL", "MAXREC": str(maxrec), "QUERY": query}
+    for k in range(tries):
+        try:
+            r = requests.post(TAP, data=data, timeout=600)
+            r.raise_for_status()
+            break
+        except requests.RequestException as ex:
+            status = getattr(ex.response, "status_code", None)
+            if k == tries - 1 or (status is not None and status < 500):
+                raise
+            log.warning("MAST search: %s; retrying in %.0f s", ex, wait * 2**k)
+            time.sleep(wait * 2**k)
     df = parse_single_table(io.BytesIO(r.content)).to_table().to_pandas()
     for c in df.columns:
         if df[c].dtype == object:
@@ -62,19 +75,24 @@ def contains(vertices: np.ndarray, ra: float, dec: float) -> bool:
 
 
 def find_exposures(ra: float, dec: float, elements=SLITLESS, calib_level: int | None = 2,
-                   radius_deg: float = 0.3) -> pd.DataFrame:
-    """Roman exposures whose detector footprint contains (ra, dec), oldest first."""
-    els = ", ".join(f"'{e}'" for e in elements)
+                   radius_deg: float = 0.12) -> pd.DataFrame:
+    """Roman exposures whose detector footprint contains (ra, dec), oldest first.
+
+    A detector's corners are 0.09 deg from its centre, so radius_deg misses none.
+    """
     cosd = max(np.cos(np.radians(dec)), 1e-3)
     q = (
         "SELECT obs_id, filters, calib_level, dataproduct_type, t_min, t_max, t_exptime, s_ra, s_dec, s_region "
-        f"FROM dbo.ObsPointing WHERE obs_collection = 'ROMAN' AND filters IN ({els}) "
+        "FROM dbo.ObsPointing WHERE obs_collection = 'ROMAN' "
         f"AND s_dec BETWEEN {dec - radius_deg} AND {dec + radius_deg} "
         f"AND s_ra BETWEEN {ra - radius_deg / cosd} AND {ra + radius_deg / cosd}"
     )
     if calib_level is not None:
         q += f" AND calib_level = {int(calib_level)}"
+    # Naming filters in the query can run it into the service's time limit.
     df = tap(q)
+    if len(df):
+        df = df[df.filters.isin(list(elements))]
     if df.empty:
         return df
     keep = [contains(parse_polygon(s), ra, dec) for s in df.s_region]

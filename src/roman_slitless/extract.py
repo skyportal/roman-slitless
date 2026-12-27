@@ -106,6 +106,7 @@ class TracePosition:
     y_red: float
     shift: float = 0.0
     refined_bands: int = 0
+    locked: bool = False
 
     def x(self, rows):
         return self.x_direct + self.dx + self.shift + self.tilt * (np.asarray(rows, float) - self.y_direct)
@@ -198,6 +199,82 @@ def refine_trace(cut: Cutout, pos: TracePosition, profile: CrossProfile, host=No
         else:
             pos.refined_bands = -len(shifts)
     return pos
+
+
+def lock_trace(cut: Cutout, pos: TracePosition, profile: CrossProfile, host, bands: int = 6, max_shift: float = 1.5,
+               step: float = 0.05, min_gain: float = 25.0) -> TracePosition:
+    """Place the trace with the host's light and the target's together, for a target too faint to place its own.
+
+    Needs a host profile as sharp as the traces (`host.roman_host_profile`): its offset from the target is then
+    known, and a common shift moves both. Kept when it lowers chi2 by min_gain and stays inside max_shift.
+    """
+    model, (lo, hi) = default_model(host)
+    good = cut.good()
+    r0, r1 = int(min(pos.y_blue, pos.y_red)), int(max(pos.y_blue, pos.y_red))
+    rows = np.arange(max(r0, 0), min(r1, cut.sci.shape[0]))
+    shifts = np.arange(-max_shift, max_shift + step / 2, step)
+    total, dof = np.zeros(len(shifts)), 0
+    for part in np.array_split(rows, bands):
+        if len(part) < 5:
+            continue
+        xc = pos.x(part)
+        u0 = np.arange(lo, hi + 1)
+        cols = np.round(xc).astype(int)[:, None] + u0
+        if cols.min() < 0 or cols.max() >= cut.sci.shape[1]:
+            continue
+        d = np.where(good[part[:, None], cols], cut.sci[part[:, None], cols], np.nan)
+        e = cut.err[part[:, None], cols]
+        n = np.isfinite(d).sum(axis=0)
+        ok = n > 0.5 * len(part)
+        if ok.sum() < 12:
+            continue
+        mean = np.nanmean(d[:, ok], axis=0)
+        err = np.sqrt(np.nanmean(np.where(np.isfinite(d), e**2, np.nan)[:, ok], axis=0) / n[ok])
+        u = (cols - xc[:, None]).mean(axis=0)[ok]
+        frac = float(np.mean(pos.frac(part)))
+        total += [_wls(_design(u - s, frac, profile, host, model), mean, err)[2] for s in shifts]
+        dof += ok.sum() - 4
+    if dof <= 0:
+        return pos
+    total /= max(total.min() / dof, 1.0)  # an imperfect host model must not make every shift significant
+    k = int(np.argmin(total))
+    if total[np.argmin(np.abs(shifts))] - total[k] > min_gain and abs(shifts[k]) < max_shift - 2 * step:
+        pos.shift += float(shifts[k])
+        pos.locked = True
+    return pos
+
+
+# Positions beside the target (px across the dispersion) where the same fit should find nothing.
+NULL_OFFSETS = np.r_[np.arange(-11, -3), np.arange(4, 12)].astype(float)
+
+
+def null_fluxes(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows: pd.DataFrame, host=None,
+                offsets=NULL_OFFSETS) -> dict:
+    """Trace flux and error a second point source gets at each offset, with the target and host in the fit.
+
+    Their scatter against the errors measures what the model leaves in the data: a wrong host profile or a
+    neighbour's trace gives fluxes many sigma from zero there, and as wrong a flux at the target.
+    """
+    model, (lo, hi) = default_model(host)
+    good = cut.good()
+    use = rows[rows.frac.between(0, 1) & np.isfinite(rows.counts)]
+    flux, var = np.zeros(len(offsets)), np.zeros(len(offsets))
+    for r, frac, chi2r in zip(use.row.values - cut.y0, use.frac.values, use.chi2r.values):
+        xc = float(pos.x(r))
+        cols = np.arange(int(round(xc)) + lo, int(round(xc)) + hi + 1)
+        u = cols - xc
+        ok = good[r, cols]
+        A = _design(u, frac, profile, host, model)[ok] / cut.err[r, cols][ok, None]
+        d = cut.sci[r, cols][ok] / cut.err[r, cols][ok]
+        # Regress the rest of the model out of the data and of each trial source (Frisch-Waugh).
+        q = np.linalg.qr(A)[0]
+        T = np.array([profile.sample(frac, u - o) for o in offsets]).T[ok] / cut.err[r, cols][ok, None]
+        T = T - q @ (q.T @ T)
+        w = (T**2).sum(axis=0)
+        fine = w > 1e-12
+        flux[fine] += (T[:, fine] * (d - q @ (q.T @ d))[:, None]).sum(axis=0) / w[fine]
+        var[fine] += max(chi2r, 1.0) / w[fine]
+    return dict(offsets=list(map(float, offsets)), flux=flux.tolist(), err=np.sqrt(var).tolist())
 
 
 def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=None, host=None,
