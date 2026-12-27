@@ -185,7 +185,7 @@ def null_scatter(null: dict | None) -> float:
 
 
 # Below this `detection` a visit cannot be told from host residuals: on 12 supernovae, four of the nine
-# visits at 3-5 came out 1.7 to 3 times brighter than imaging.
+# visits at 3-5 came out 1.8 to 3.5 times brighter than imaging in some band.
 MIN_DETECTION = 5.0
 
 

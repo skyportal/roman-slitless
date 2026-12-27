@@ -143,8 +143,8 @@ For each exposure:
 7. **Detection.** The same fit is repeated with a second source at 16 positions 4–11 px beside the
    target, where it should find nothing. `trace_snr` over the rms of those S/N values is
    `detection`; `TargetResult.detection` combines a visit's frames. Below 5 the spectrum may be host
-   residuals and a warning says so: on 12 supernovae, four of the nine visits at 3–5 came out 1.7
-   to 3 times brighter than imaging in at least one band.
+   residuals and a warning says so: on 12 supernovae, four of the nine visits at 3–5 came out 1.8
+   to 3.5 times brighter than imaging in at least one band.
 
 ## GDPS trace model
 
