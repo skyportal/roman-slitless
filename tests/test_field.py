@@ -89,6 +89,23 @@ def test_bright_cut_masks_only_light_no_neighbour_model_explains():
     assert np.isnan(unexplained).all() and np.isnan(raw).all()
 
 
+def test_bright_star_is_not_masked_by_its_own_wings():
+    """Wings the profile underestimates, uneven between the side bands, cost a bright star no rows."""
+    ny, nx, rows = 400, 120, np.arange(50, 350)
+    src = extract.Source(rows, np.full(len(rows), 60.0), 4, 1.2, nx)
+    own = np.full(len(rows), 100.0)
+    x = np.arange(nx) - 60.0
+    wings = np.broadcast_to(0.3 * np.exp(-np.abs(x) / 30) * (1 + 0.1 * np.sign(x)), (ny, nx))
+    img = wings.copy()
+    extract.paint(img, src, own)
+    M_own = np.zeros((ny, nx))
+    extract.paint(M_own, src, own)
+
+    c, _ = extract.box_extract(img, np.full((ny, nx), 0.02 ** 2), src, M_own, own, img)
+    assert np.isfinite(c).all()
+    assert np.median(c / src.box_frac) == pytest.approx(100.0, rel=0.02)
+
+
 def test_crowding_is_the_median_neighbour_light_over_a_source_own():
     nx, rows = 160, np.arange(50, 350)
 

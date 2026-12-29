@@ -25,12 +25,14 @@ times what its photometry predicts (photometry alone where saturation empties th
 each source is re-extracted after subtracting the other sources' models, NPASS - 1 times. Pixels are
 masked where that model exceeds CONTAM_SIGMA times the pixel error, or where the frame, median-
 smoothed over 31 rows along the dispersion, exceeds the neighbours' models by more than BRIGHT_T and
-the source's own model explains less than half of that (bright-star halos, uncatalogued sources).
+OWN_WING of the source's own peak, and the source's own model explains less than half of that
+(bright-star halos, uncatalogued sources).
 Counting the neighbours' models keeps a bright galaxy's modelled light from masking its neighbours:
 on 1042 that gives 1.3% more spectra than a cut on the raw frame, 110 more objects with a line at
 S/N >= 7 against 18 more in the negated spectra, and 7 more redshifts that DESI confirms. Rows whose
-two side bands disagree by more than SIDE_SIGMA are dropped. Each row's sum is corrected for missing
-pixels by the source profile. Box half-width follows the source size.
+two side bands disagree by more than SIDE_SIGMA are dropped, unless that is worth less than SIDE_TOL
+of the source's counts. Each row's sum is corrected for missing pixels by the source profile. Box
+half-width follows the source size.
 
 Without the masks, the same line search on negated spectra finds as many lines as on the real ones.
 
@@ -75,6 +77,8 @@ CROWDED_OVERLAP = 30.0  # median neighbour-over-own model light in a box beyond 
 # PHOT_CAP, CONTAM_SIGMA and NPASS on crowded frames, whose bright cut ignores the neighbours' models
 CROWDED = dict(phot_cap=1.0, contam_sigma=10.0, npass=5, net_bright=False)
 BRIGHT_T = 0.04  # DN/s per pixel, about 3.5 sigma of a 31-row median
+SIDE_TOL = 0.02  # a side-band disagreement worth less than this share of the source's counts in the box is harmless
+OWN_WING = 0.05  # of a source's own profile peak: fainter light may be its own wings, which the profile underestimates
 SIDE_SIGMA = 5.0
 CONTAM_SIGMA = 2.0
 MIN_PROFILE = 0.75  # least profile fraction of good box pixels for a row
@@ -269,8 +273,8 @@ def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: f
     """Box counts and variance per row; with a model M and this source's S, masks pixels its neighbours dominate.
 
     bright: the frame median-smoothed along the dispersion; pixels where it exceeds the neighbours'
-    models (with net_bright; else zero) by more than BRIGHT_T, and the source's own model explains less
-    than half of that, are masked too.
+    models (with net_bright; else zero) by more than BRIGHT_T and OWN_WING of the source's own peak, and
+    the source's own model explains less than half of that, are masked too.
     """
     n = len(s.rows)
     c = np.full(n, np.nan)
@@ -291,8 +295,9 @@ def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: f
             bb, bs = bright[rr, s.cols[b]], bright[rr, s.scol[b]]
             if net_bright:  # light the neighbours' models already explain is theirs, not a halo
                 bb, bs = bb - ob, bs - os_
-            box = np.where((bb > BRIGHT_T) & (S[b][:, None] * s.pbox[b] < 0.5 * bb), np.nan, box)
-            sd = np.where((bs > BRIGHT_T) & (S[b][:, None] * s.pside[b] < 0.5 * bs), np.nan, sd)
+            t = np.maximum(BRIGHT_T, OWN_WING * S[b] * s.pbox[b].max(1))[:, None]
+            box = np.where((bb > t) & (S[b][:, None] * s.pbox[b] < 0.5 * bb), np.nan, box)
+            sd = np.where((bs > t) & (S[b][:, None] * s.pside[b] < 0.5 * bs), np.nan, sd)
     good_pix = np.isfinite(box)
     pg = np.where(good_pix, s.pbox[b], 0).sum(1) / s.box_frac[b]
     with warnings.catch_warnings():
@@ -309,6 +314,9 @@ def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: f
     with np.errstate(invalid="ignore"):
         side_ok = ~(np.abs(lr) > SIDE_SIGMA * se / np.sqrt(15 / 1.57))
     ngood = good_pix.sum(1)
+    if S is not None:
+        with np.errstate(invalid="ignore"):
+            side_ok |= np.abs(lr) * ngood < SIDE_TOL * S[b] * s.box_frac[b]
     with np.errstate(invalid="ignore", divide="ignore"):
         cc = (np.nansum(box, 1) - ngood * bg) / pg
         vv = (np.nansum(np.where(good_pix, ebox, 0), 1) + ngood ** 2 * 1.57 * e_side / np.maximum(nside, 1)) / pg ** 2
