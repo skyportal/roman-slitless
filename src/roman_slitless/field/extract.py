@@ -59,7 +59,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import erf
 
-from .. import gdps
+from .. import _core, gdps
 from ..calib import ELEMENTS
 from ..cutout import Cutout
 from ..geometry import DOUBLED, _plane, doubling, fit_geometry, star_traces
@@ -71,21 +71,26 @@ LAM = np.linspace(0.96, 1.97, 203)  # um, where GDPS traces are evaluated
 LAM_BLUE, LAM_RED = 1.0000, 1.9177  # um, span of the zeroth-order model
 ZMAG_MASK = 23.5  # z (AB) of sources whose zeroth orders are masked
 BAND_NM = {"mag_z": 920.0, "mag_w1": 3400.0, **{f"mag_{b.lower()}": v for b, v in PIVOT.items()}}
-ZEROTH_PAD = (2, 8)  # x, y margins (px) about a predicted zeroth-order streak, grown for sources brighter than z = 20
-PHOT_CAP = 4.0
-CROWDED_OVERLAP = 30.0  # median neighbour-over-own model light in a box beyond which a frame is crowded
+ZEROTH_PAD = _core.FIELD_ZEROTH_PAD  # x, y margins (px) about a predicted zeroth-order streak
+PHOT_CAP = _core.FIELD_PHOT_CAP
+CROWDED_OVERLAP = _core.FIELD_CROWDED_OVERLAP  # median neighbour-over-own model light beyond which a frame is crowded
 # PHOT_CAP, CONTAM_SIGMA and NPASS on crowded frames, whose bright cut ignores the neighbours' models
-CROWDED = dict(phot_cap=1.0, contam_sigma=10.0, npass=5, net_bright=False)
-BRIGHT_T = 0.04  # DN/s per pixel, about 3.5 sigma of a 31-row median
-SIDE_TOL = 0.02  # a side-band disagreement worth less than this share of the source's counts in the box is harmless
-OWN_WING = 0.05  # of a source's own profile peak: fainter light may be its own wings, which the profile underestimates
-SIDE_SIGMA = 5.0
-CONTAM_SIGMA = 2.0
-MIN_PROFILE = 0.75  # least profile fraction of good box pixels for a row
+CROWDED = dict(
+    phot_cap=_core.FIELD_CROWDED_PHOT_CAP,
+    contam_sigma=_core.FIELD_CROWDED_CONTAM_SIGMA,
+    npass=_core.FIELD_CROWDED_NPASS,
+    net_bright=False,
+)
+BRIGHT_T = _core.FIELD_BRIGHT_T  # DN/s per pixel, about 3.5 sigma of a 31-row median
+SIDE_TOL = _core.FIELD_SIDE_TOL  # side-band disagreement worth less than this share of source counts is harmless
+OWN_WING = _core.FIELD_OWN_WING  # of a source's own profile peak: fainter light may be its own wings
+SIDE_SIGMA = _core.FIELD_SIDE_SIGMA
+CONTAM_SIGMA = _core.FIELD_CONTAM_SIGMA
+MIN_PROFILE = _core.FIELD_MIN_PROFILE  # least profile fraction of good box pixels for a row
 PIX = 0.11  # arcsec
-NPASS = 3
-SMOOTH_ROWS = 41
-SIDE = (3, 11)  # side bands from w + SIDE[0] to w + SIDE[1] px
+NPASS = _core.FIELD_NPASS
+SMOOTH_ROWS = _core.FIELD_SMOOTH_ROWS
+SIDE = _core.FIELD_SIDE  # side bands from w + SIDE[0] to w + SIDE[1] px
 MIN_ROWS = 30
 MIN_STARS = 10  # Gaia traces on the x plane needed to trust the pointing, a frame's own or its exposure's
 EDGE_STARS = 8  # stars on an edge plane used to shift the rows
@@ -218,54 +223,76 @@ class Source:
     """One source's first-order trace on the frame: rows, x centres, box, side bands and model footprint."""
 
     def __init__(self, rows, xr, half, sigma, nx):
-        self.rows, self.xr, self.w = rows, xr, half
-        xc = np.rint(xr).astype(int)
-        self.cols = xc[:, None] + np.arange(-half, half + 1)[None, :]
-        side = np.r_[-half - SIDE[1]:-half - SIDE[0] + 1, half + SIDE[0]:half + SIDE[1] + 1]
-        self.scol = xc[:, None] + side[None, :]
-        self.inb = ((self.cols.min(1) >= 0) & (self.cols.max(1) < nx)
-                    & (self.scol.min(1) >= 0) & (self.scol.max(1) < nx))
-        h = int(np.ceil(3 * np.hypot(sigma, 4.0)))
-        self.mcols = xc[:, None] + np.arange(-h, h + 1)[None, :]
-        self.mprof = profile(sigma, self.mcols - xr[:, None])
-        self.mok = (self.mcols >= 0) & (self.mcols < nx)
-        self.pbox = profile(sigma, self.cols - xr[:, None])
-        self.pside = profile(sigma, self.scol - xr[:, None])
-        self.box_frac = self.pbox.sum(1)
+        self.rows = np.asarray(rows, dtype=np.int64)
+        self.xr = np.ascontiguousarray(xr, dtype=np.float64)
+        self.w = int(half)
+        self.sigma = float(sigma)
+        self.nx = int(nx)
+        xc = np.rint(self.xr).astype(int)
+        span = self.w + SIDE[1]
+        self.inb = (xc - span >= 0) & (xc + span < self.nx)
+        self.box_frac = _core.field_box_frac(self.xr, self.w, self.sigma)
+
+    @property
+    def cols(self):
+        xc = np.rint(self.xr).astype(int)
+        return xc[:, None] + np.arange(-self.w, self.w + 1)[None, :]
+
+    @property
+    def scol(self):
+        xc = np.rint(self.xr).astype(int)
+        side = np.r_[-self.w - SIDE[1]:-self.w - SIDE[0] + 1, self.w + SIDE[0]:self.w + SIDE[1] + 1]
+        return xc[:, None] + side[None, :]
+
+    @property
+    def mcols(self):
+        xc = np.rint(self.xr).astype(int)
+        h = int(np.ceil(3 * np.hypot(self.sigma, 4.0)))
+        return xc[:, None] + np.arange(-h, h + 1)[None, :]
+
+    @property
+    def mprof(self):
+        return profile(self.sigma, self.mcols - self.xr[:, None])
+
+    @property
+    def mok(self):
+        mc = self.mcols
+        return (mc >= 0) & (mc < self.nx)
+
+    @property
+    def pbox(self):
+        return profile(self.sigma, self.cols - self.xr[:, None])
+
+    @property
+    def pside(self):
+        return profile(self.sigma, self.scol - self.xr[:, None])
 
 
 def paint(img, s: Source, S, sign=1.0):
     """Add (sign = -1: subtract) S counts per row spread over the source's profile."""
-    v = sign * S[:, None] * s.mprof
-    rr = np.broadcast_to(s.rows[:, None], s.mcols.shape)
-    img[rr[s.mok], s.mcols[s.mok]] += v[s.mok]
-
-
-def mask_zeroth(mask, zx, zy, sigma, nx, ny, mag):
-    """Mark a zeroth-order streak, padded by ZEROTH_PAD (more for bright sources), in a boolean mask."""
-    grow = max(0.0, 20.0 - mag)
-    pad_x, pad_y = ZEROTH_PAD[0] + int(2 * grow), ZEROTH_PAD[1] + int(3 * grow)
-    y0, y1 = int(np.floor(zy.min())) - pad_y, int(np.ceil(zy.max())) + pad_y
-    rows = np.arange(max(y0, 0), min(y1, ny - 1) + 1)
-    if len(rows) == 0:
+    if len(s.rows) == 0:
         return
-    o = np.argsort(zy)
-    xr = np.interp(rows, zy[o], zx[o])
-    h = int(np.ceil(2.5 * sigma)) + pad_x
-    cols = np.rint(xr).astype(int)[:, None] + np.arange(-h, h + 1)[None, :]
-    ok = (cols >= 0) & (cols < nx)
-    rr = np.broadcast_to(rows[:, None], cols.shape)
-    mask[rr[ok], cols[ok]] = True
+    s_arr = np.ascontiguousarray(S, dtype=np.float64)
+    row0 = int(s.rows[0])
+    if img.flags["C_CONTIGUOUS"]:
+        if img.dtype == np.float32:
+            _core.field_paint_f32(img, row0, s.xr, s.w, s.sigma, s_arr, float(sign))
+            return
+        if img.dtype == np.float64:
+            _core.field_paint_f64(img, row0, s.xr, s.w, s.sigma, s_arr, float(sign))
+            return
+    v = sign * s_arr[:, None] * s.mprof
+    rr = np.broadcast_to(s.rows[:, None], s.mcols.shape)
+    mok = s.mok
+    img[rr[mok], s.mcols[mok]] += v[mok]
 
 
 def smooth_counts(c, box_frac):
     """Total counts per row (box counts over box fraction): running median, gaps filled, >= 0."""
-    t = pd.Series(c / box_frac).rolling(SMOOTH_ROWS, center=True, min_periods=8).median().values
-    ok = np.isfinite(t)
-    if ok.sum() < 2:
-        return np.zeros_like(c)
-    t = np.interp(np.arange(len(t)), np.where(ok)[0], t[ok])
-    return np.clip(t, 0, None)
+    return _core.field_smooth_counts(
+        np.ascontiguousarray(c, dtype=np.float64),
+        np.ascontiguousarray(box_frac, dtype=np.float64),
+    )
 
 
 def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: float = CONTAM_SIGMA,
@@ -276,69 +303,22 @@ def box_extract(img, e2, s: Source, M=None, S=None, bright=None, contam_sigma: f
     models (with net_bright; else zero) by more than BRIGHT_T and OWN_WING of the source's own peak, and
     the source's own model explains less than half of that, are masked too.
     """
-    n = len(s.rows)
-    c = np.full(n, np.nan)
-    v = np.full(n, np.nan)
-    if not s.inb.any():
-        return c, v
-    b = s.inb
-    rr = s.rows[b][:, None]
-    box, ebox = img[rr, s.cols[b]], e2[rr, s.cols[b]]
-    sd, eside = img[rr, s.scol[b]], e2[rr, s.scol[b]]
-    if M is not None:
-        ob = M[rr, s.cols[b]] - S[b][:, None] * s.pbox[b]
-        os_ = M[rr, s.scol[b]] - S[b][:, None] * s.pside[b]
-        box = np.where(ob > contam_sigma * np.sqrt(ebox), np.nan, box)
-        # The background in the box is sky alone, so the source's own wing light leaves the side bands.
-        sd = np.where(os_ > contam_sigma * np.sqrt(eside), np.nan, sd) - S[b][:, None] * s.pside[b]
-        if bright is not None:
-            bb, bs = bright[rr, s.cols[b]], bright[rr, s.scol[b]]
-            if net_bright:  # light the neighbours' models already explain is theirs, not a halo
-                bb, bs = bb - ob, bs - os_
-            t = np.maximum(BRIGHT_T, OWN_WING * S[b] * s.pbox[b].max(1))[:, None]
-            box = np.where((bb > t) & (S[b][:, None] * s.pbox[b] < 0.5 * bb), np.nan, box)
-            sd = np.where((bs > t) & (S[b][:, None] * s.pside[b] < 0.5 * bs), np.nan, sd)
-    good_pix = np.isfinite(box)
-    pg = np.where(good_pix, s.pbox[b], 0).sum(1) / s.box_frac[b]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        bg = np.nanmedian(sd, 1)
-        # Left and right side bands must agree: a gradient across the box means unmodelled light.
-        k = sd.shape[1] // 2
-        left, right = np.nanmedian(sd[:, :k], 1), np.nanmedian(sd[:, k:], 1)
-        e_side = np.nanmedian(eside, 1)
-    nside = np.isfinite(sd).sum(1)
-    nl, nr = np.isfinite(sd[:, :k]).sum(1), np.isfinite(sd[:, k:]).sum(1)
-    se = 1.25 * np.sqrt(e_side) * np.sqrt(1 / np.maximum(nl, 1) + 1 / np.maximum(nr, 1))
-    lr = pd.Series(left - right).rolling(15, center=True, min_periods=5).median().values
-    with np.errstate(invalid="ignore"):
-        side_ok = ~(np.abs(lr) > SIDE_SIGMA * se / np.sqrt(15 / 1.57))
-    ngood = good_pix.sum(1)
-    if S is not None:
-        with np.errstate(invalid="ignore"):
-            side_ok |= np.abs(lr) * ngood < SIDE_TOL * S[b] * s.box_frac[b]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        cc = (np.nansum(box, 1) - ngood * bg) / pg
-        vv = (np.nansum(np.where(good_pix, ebox, 0), 1) + ngood ** 2 * 1.57 * e_side / np.maximum(nside, 1)) / pg ** 2
-    good = (pg >= MIN_PROFILE) & (nside >= 6) & side_ok
-    c[b] = np.where(good, cc, np.nan)
-    v[b] = np.where(good, vv, np.nan)
-    return c, v
+    if len(s.rows) == 0:
+        return np.zeros(0, float), np.zeros(0, float)
+    img32 = np.ascontiguousarray(img, dtype=np.float32)
+    e2_32 = np.ascontiguousarray(e2, dtype=np.float32)
+    m32 = None if M is None else np.ascontiguousarray(M, dtype=np.float32)
+    s64 = None if S is None else np.ascontiguousarray(S, dtype=np.float64)
+    b32 = None if bright is None else np.ascontiguousarray(bright, dtype=np.float32)
+    return _core.field_box_extract(
+        img32, e2_32, int(s.rows[0]), s.xr, s.w, s.sigma, s.box_frac,
+        m32, s64, b32, float(contam_sigma), bool(net_bright),
+    )
 
 
 def smoothed_excess(d):
     """Frame minus a coarse sky, median-smoothed over 31 rows along the dispersion (NaN as sky)."""
-    from scipy.ndimage import median_filter, zoom
-
-    ny, nx = d.shape
-    blk = 64
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        sky = np.nanmedian(d[: ny // blk * blk, : nx // blk * blk].reshape(ny // blk, blk, nx // blk, blk), axis=(1, 3))
-    sky = np.where(np.isfinite(sky), sky, np.nanmedian(sky))
-    sky = zoom(sky, (ny / sky.shape[0], nx / sky.shape[1]), order=1)
-    x = np.nan_to_num(d - sky, nan=0.0)
-    return median_filter(x, size=(31, 1)).astype(np.float32)
+    return _core.field_smoothed_excess(np.ascontiguousarray(d, dtype=np.float32))
 
 
 def photometry(cat: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -379,27 +359,32 @@ def model_counts(c, box_frac, phot, cap: float = PHOT_CAP):
 
     Photometry alone where the extraction is mostly empty (saturated stars).
     """
-    if np.isfinite(c).mean() < 0.3:
-        return phot
-    return np.minimum(smooth_counts(c, box_frac), cap * phot + 1e-3)
+    return _core.field_model_counts(
+        np.ascontiguousarray(c, dtype=np.float64),
+        np.ascontiguousarray(box_frac, dtype=np.float64),
+        np.ascontiguousarray(phot, dtype=np.float64),
+        float(cap),
+    )
 
 
 def crowding(M, srcs: dict, S: dict) -> float:
     """Median over sources of the neighbours' model light in a source's box over its own."""
-    r = []
-    for i, s in srcs.items():
-        own = S[i] * s.box_frac
-        with np.errstate(invalid="ignore"):
-            r.append(np.nanmedian((box_sum(M, s) - own) / np.maximum(own, 1e-3)))
-    r = np.asarray(r, float)
-    return float(np.nanmedian(r)) if np.isfinite(r).any() else 0.0
-
-
-def box_sum(img, s: Source):
-    out = np.full(len(s.rows), np.nan)
-    if s.inb.any():
-        out[s.inb] = img[s.rows[s.inb][:, None], s.cols[s.inb]].sum(1)
-    return out
+    if not srcs:
+        return 0.0
+    keys = list(srcs)
+    row0s = [int(srcs[i].rows[0]) for i in keys]
+    xrs = [srcs[i].xr for i in keys]
+    halves = [srcs[i].w for i in keys]
+    sigmas = [srcs[i].sigma for i in keys]
+    box_fracs = [srcs[i].box_frac for i in keys]
+    s_list = [np.ascontiguousarray(S[i], dtype=np.float64) for i in keys]
+    if M.dtype == np.float32:
+        return _core.field_crowding_f32(
+            np.ascontiguousarray(M, dtype=np.float32), row0s, xrs, halves, sigmas, box_fracs, s_list
+        )
+    return _core.field_crowding_f64(
+        np.ascontiguousarray(M, dtype=np.float64), row0s, xrs, halves, sigmas, box_fracs, s_list
+    )
 
 
 def _empty(obs: str, detector: str, refused: str, summary=None, stars=None, own: int = 0) -> dict:
@@ -488,14 +473,15 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
     sigma = np.hypot(0.9, 0.6 * r_px)
     half = np.clip(np.rint(2.5 + r_px), 3, 10).astype(int)
 
-    zok = np.all(np.isfinite(zy), 1) & np.all(np.isfinite(zx), 1)
-    zmask = np.zeros(d.shape, bool)
-    for j in np.where(zok & np.isfinite(mag_z) & (mag_z < ZMAG_MASK))[0]:
-        mask_zeroth(zmask, zx[j], zy[j], sigma[j], nx, ny, mag_z[j])
+    zmask = _core.field_mask_zeroth_all(
+        ny, nx, np.ascontiguousarray(zx, np.float64), np.ascontiguousarray(zy, np.float64),
+        np.ascontiguousarray(sigma, np.float64), np.ascontiguousarray(mag_z, np.float64), float(ZMAG_MASK),
+    )
     d[zmask] = np.nan
     bright = smoothed_excess(d)
 
-    srcs = {}
+    keep, row0s, xrs, halves, sigmas, s_phots, recs = [], [], [], [], [], [], []
+    sens = Sensitivity(cut.detector)
     for i in range(len(near)):
         y_lo, y_hi = np.nanmin(ty[i]), np.nanmax(ty[i])
         if not (np.isfinite(y_lo) and np.isfinite(y_hi)) or y_hi < 0 or y_lo > ny - 1:
@@ -506,55 +492,28 @@ def extract_frame(cut: Cutout, catalog: pd.DataFrame, gaia: pd.DataFrame, poly: 
         xr = np.interp(rows, ty[i], tx[i])
         if xr.max() < -10 or xr.min() > nx + 10:
             continue
-        srcs[i] = Source(rows, xr, half[i], sigma[i], nx)
-    if not srcs:
+        keep.append(i)
+        row0s.append(int(rows[0]))
+        xrs.append(np.ascontiguousarray(xr, dtype=np.float64))
+        halves.append(int(half[i]))
+        sigmas.append(float(sigma[i]))
+        s_phots.append(np.ascontiguousarray(sens.counts_per_row(nodes, mags[i], rows, ty[i]), dtype=np.float64))
+        recs.append(dict(id=int(near.id.iat[i]), obs_id=obs, detector=cut.detector, x=xw[i], y=yw[i],
+                         half=int(half[i]), row0=int(rows[0]), nrow=len(rows), dx_res=ddx[i], dy_res=ddy[i],
+                         z0_x=zx[i, 1], z0_y=zy[i, 1]))
+    if not keep:
         return refuse("no traces on the frame")
 
-    sens = Sensitivity(cut.detector)
-    S_phot = {i: sens.counts_per_row(nodes, mags[i], s.rows, ty[i]) for i, s in srcs.items()}
-    counts, var = {}, {}
-    for i, s in srcs.items():
-        counts[i], var[i] = box_extract(d, e2, s)
-    cap, contam, npass, net, crowd = PHOT_CAP, CONTAM_SIGMA, NPASS, True, None
-    k = 0
-    while k < npass - 1:
-        S = {i: model_counts(counts[i], s.box_frac, S_phot[i], cap) for i, s in srcs.items()}
-        M = np.zeros_like(d)
-        for i, s in srcs.items():
-            paint(M, s, S[i])
-        if crowd is None:
-            crowd = crowding(M, srcs, S)
-            summary.update(crowding=round(crowd, 2), crowded=crowd > CROWDED_OVERLAP)
-            if crowd > CROWDED_OVERLAP:
-                cap, contam, npass, net = (CROWDED[c] for c in ("phot_cap", "contam_sigma", "npass", "net_bright"))
-                continue
-        R = d - M
-        for i, s in srcs.items():
-            paint(R, s, S[i])  # this source's own first order back in
-            counts[i], var[i] = box_extract(R, e2, s, M, S[i], bright, contam, net)
-            paint(R, s, S[i], -1.0)
-        k += 1
-
-    recs, C, V, Z, K = [], [], [], [], []
-    for i, s in srcs.items():
-        own = S[i] * s.box_frac
-        contam = box_sum(M, s) - own
-        fl = np.zeros(len(s.rows), np.uint8)
-        if s.inb.any():
-            rr = s.rows[s.inb][:, None]
-            fl[s.inb] = (zmask[rr, s.cols[s.inb]].any(1) | zmask[rr, s.scol[s.inb]].any(1)).astype(np.uint8)
-        recs.append(dict(id=int(near.id.iat[i]), obs_id=obs, detector=cut.detector, x=xw[i], y=yw[i], half=s.w,
-                         row0=int(s.rows[0]), nrow=len(s.rows), dx_res=ddx[i], dy_res=ddy[i], z0_x=zx[i, 1],
-                         z0_y=zy[i, 1]))
-        C.append(counts[i].astype(np.float32))
-        V.append(var[i].astype(np.float32))
-        Z.append(fl)
-        K.append((contam / np.maximum(own, 1e-3)).astype(np.float32))
-    keep = list(srcs)
+    mp = _core.field_multipass_extract(
+        np.ascontiguousarray(d, np.float32), np.ascontiguousarray(e2, np.float32),
+        np.ascontiguousarray(bright, np.float32), np.ascontiguousarray(zmask, bool),
+        row0s, xrs, halves, sigmas, s_phots, model_out is not None,
+    )
+    summary.update(crowding=round(float(mp["crowding"]), 2), crowded=bool(mp["crowded"]))
     if model_out is not None:
-        np.save(model_out, M.astype(np.float32))
-    return dict(table=pd.DataFrame(recs).to_records(index=False), counts=np.concatenate(C), var=np.concatenate(V),
-                zeroth=np.concatenate(Z), overlap=np.concatenate(K), lam=LAM, ty=ty[keep].astype(np.float32),
+        np.save(model_out, mp["model"])
+    return dict(table=pd.DataFrame(recs).to_records(index=False), counts=mp["counts"], var=mp["var"],
+                zeroth=mp["zeroth"], overlap=mp["overlap"], lam=LAM, ty=ty[keep].astype(np.float32),
                 tx=tx[keep].astype(np.float32), summary=np.array(repr(summary)), refused=np.array(""),
                 obs_id=np.array(obs), detector=np.array(cut.detector), star_res=stars["res"],
                 star_second=stars["second"], own_stars=np.array(own))

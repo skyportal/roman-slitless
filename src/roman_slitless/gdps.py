@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 from numpy.polynomial.polynomial import polyval2d
 
+from . import _core
 from .calib import ELEMENTS, OPTMODEL, RowSolution, edge_indices, load_absflux, reference
 
 DATA = Path(__file__).parent / "data"
@@ -44,10 +45,14 @@ TRACE_OFFSET = {"PRISM": ((-38.05, 22.385, 5.984, 13.292, -17.632, 5.204),
 MODEL_WAVELENGTHS = ("GRISM",)
 
 # um; a grism zeroth order is a compact spot at this end of the model's 35-row streak (14 frames of 1088 and 1033).
-ZEROTH_UM = 1.9177
+ZEROTH_UM = _core.GDPS_ZEROTH_UM
 
 # SIAF WFI_CEN, in-flight 2026-10-13: V2Ref, V3Ref ["], V3IdlYAngle [deg].
-WFI_CEN = dict(v2_ref=1686.548, v3_ref=-1014.664, v3_idl_y_angle=-60.14113)
+WFI_CEN = dict(
+    v2_ref=_core.GDPS_WFI_CEN_V2_REF,
+    v3_ref=_core.GDPS_WFI_CEN_V3_REF,
+    v3_idl_y_angle=_core.GDPS_WFI_CEN_V3_IDL_Y_ANGLE,
+)
 
 
 def _unit(lon_deg, lat_deg):
@@ -68,23 +73,7 @@ def _north_east(u):
 
 def wfi_cen_pointing(ra_v1: float, dec_v1: float, pa_v3: float, k: float) -> tuple[float, float, float]:
     """Sky position of WFI_CEN and the PA of its +Y_idl axis (deg), from the V1 keywords and VA scale k."""
-    v1 = _unit(ra_v1, dec_v1)
-    n, e = _north_east(v1)
-    pa = np.deg2rad(pa_v3)
-    v3 = np.cos(pa) * n + np.sin(pa) * e
-    att = np.column_stack([v1, np.cross(v3, v1), v3])
-    a, b = WFI_CEN["v2_ref"] / 3600.0, WFI_CEN["v3_ref"] / 3600.0
-    body = _unit(a, b)
-    body = np.array([1.0, k * body[1] / body[0], k * body[2] / body[0]])
-    p0 = att @ (body / np.linalg.norm(body))
-    a, b, th = np.deg2rad(a), np.deg2rad(b), np.deg2rad(WFI_CEN["v3_idl_y_angle"])
-    du2 = np.array([-np.sin(a) * np.cos(b), np.cos(a) * np.cos(b), 0.0])
-    du3 = np.array([-np.cos(a) * np.sin(b), -np.sin(a) * np.sin(b), np.cos(b)])
-    t = att @ (np.sin(th) * du2 + np.cos(th) * du3)
-    t = t - (t @ p0) * p0
-    n, e = _north_east(p0)
-    ra, dec = _lonlat(p0)
-    return float(ra), float(dec), float(np.degrees(np.arctan2(t @ e, t @ n)) % 360.0)
+    return _core.gdps_wfi_cen_pointing(float(ra_v1), float(dec_v1), float(pa_v3), float(k))
 
 
 def _field_axes(ra0: float, dec0: float, pa0: float):
@@ -99,18 +88,22 @@ def _field_axes(ra0: float, dec0: float, pa0: float):
 
 def sky_to_field(ra, dec, ra0: float, dec0: float, pa0: float, k: float):
     """Field-frame (FPA) position in deg: gnomonic about WFI_CEN, +y along +Y_idl, times 1/k."""
-    u = _unit(np.asarray(ra, float), np.asarray(dec, float)).reshape(3, -1)
-    p0, tx, ty = _field_axes(ra0, dec0, pa0)
-    w = p0 @ u
-    return np.degrees((tx @ u) / w) / k, np.degrees((ty @ u) / w) / k
+    ra_a, dec_a = np.broadcast_arrays(np.atleast_1d(np.asarray(ra, float)), np.atleast_1d(np.asarray(dec, float)))
+    return _core.gdps_sky_to_field(
+        np.ascontiguousarray(ra_a, dtype=np.float64),
+        np.ascontiguousarray(dec_a, dtype=np.float64),
+        float(ra0), float(dec0), float(pa0), float(k),
+    )
 
 
 def field_to_sky(xf, yf, ra0: float, dec0: float, pa0: float, k: float):
     """RA, Dec (deg) of field-frame positions: the inverse of `sky_to_field`."""
-    p0, tx, ty = _field_axes(ra0, dec0, pa0)
-    a, b = np.deg2rad(np.atleast_1d(xf) * k), np.deg2rad(np.atleast_1d(yf) * k)
-    u = p0[:, None] + tx[:, None] * a + ty[:, None] * b
-    return np.degrees(np.arctan2(u[1], u[0])) % 360.0, np.degrees(np.arcsin(u[2] / np.linalg.norm(u, axis=0)))
+    xf_a, yf_a = np.broadcast_arrays(np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float)))
+    return _core.gdps_field_to_sky(
+        np.ascontiguousarray(xf_a, dtype=np.float64),
+        np.ascontiguousarray(yf_a, dtype=np.float64),
+        float(ra0), float(dec0), float(pa0), float(k),
+    )
 
 
 @dataclass(frozen=True)
@@ -176,6 +169,7 @@ class OpticalModel:
             for o, c in om["orders"].items() if np.ndim(c.get("xmap_ij_coeff", [])) == 2
         }
         self.offset = None  # TRACE_OFFSET coefficients, applied to order 1
+        self._rust = _core.RustOpticalModel(str(path))
 
     def _chip(self, x, y, sca: int, key: str):
         c = self.distortion.get(sca)
@@ -206,14 +200,14 @@ class OpticalModel:
 
     def trace(self, xf, yf, sca: int, wl_um, order: str = "1"):
         """Detector (x, y), 1-based, of sources at FPA (xf, yf) at wavelengths wl_um: arrays (n_source, n_wl)."""
-        xf0, yf0 = np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float))
-        # The source goes to the detector and back, as in GDPS, so it is placed with the inverse distortion.
-        xf, yf = self.sca_to_fpa(*self.fpa_to_sca(xf0, yf0, sca), sca)
-        x, y = self._disperse(xf, yf, sca, wl_um, order)
-        if self.offset is not None and order == "1":
-            t = np.column_stack([np.ones_like(xf0), xf0, yf0, xf0 ** 2, xf0 * yf0, yf0 ** 2])
-            x, y = x + (t @ np.asarray(self.offset[0]))[:, None], y + (t @ np.asarray(self.offset[1]))[:, None]
-        return x, y
+        xf0, yf0 = np.broadcast_arrays(np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float)))
+        wl = np.ascontiguousarray(np.atleast_1d(np.asarray(wl_um, float)), dtype=np.float64)
+        off = None if self.offset is None else (list(self.offset[0]), list(self.offset[1]))
+        return self._rust.trace(
+            np.ascontiguousarray(xf0, dtype=np.float64),
+            np.ascontiguousarray(yf0, dtype=np.float64),
+            int(sca), wl, str(order), off,
+        )
 
     def _disperse(self, xf, yf, sca: int, wl_um, order: str):
         c = self.orders[order]
@@ -232,24 +226,12 @@ class OpticalModel:
         Newton's method on the forward map. It leaves out the source's own trip to the detector and back (about
         0.01 px), whose distortion stops 1000 px off the chip: a zeroth order lies about 1500 rows below its source.
         """
-        xs, ys = np.atleast_1d(np.asarray(xs, float)), np.atleast_1d(np.asarray(ys, float))
-        xf, yf = (np.full(xs.shape, float(v)) for v in self.sca_to_fpa(*self.crpix, sca))
-        h = 1e-4  # deg
-
-        def at(a, b):
-            x, y = self._disperse(a, b, sca, ZEROTH_UM, "0")
-            return x[:, 0], y[:, 0]
-
-        for _ in range(12):
-            x, y = at(xf, yf)
-            (xa, ya), (xb, yb) = at(xf + h, yf), at(xf, yf + h)
-            j11, j12, j21, j22 = (xa - x) / h, (xb - x) / h, (ya - y) / h, (yb - y) / h
-            det = j11 * j22 - j12 * j21
-            rx, ry = xs - x, ys - y
-            xf, yf = xf + (j22 * rx - j12 * ry) / det, yf + (j11 * ry - j21 * rx) / det
-        x, y = at(xf, yf)
-        ok = np.hypot(x - xs, y - ys) < 1e-3
-        return np.where(ok, xf, np.nan), np.where(ok, yf, np.nan)
+        xs_a, ys_a = np.broadcast_arrays(np.atleast_1d(np.asarray(xs, float)), np.atleast_1d(np.asarray(ys, float)))
+        return self._rust.zeroth_source(
+            np.ascontiguousarray(xs_a, dtype=np.float64),
+            np.ascontiguousarray(ys_a, dtype=np.float64),
+            int(sca),
+        )
 
 
 @lru_cache(maxsize=2)
@@ -261,7 +243,9 @@ def optical_model(element: str = "GRISM") -> OpticalModel:
     m = OpticalModel(path if path.exists() else reference(name))
     if not m.distortion:
         # Chip distortion places the detectors, so the grism's in-flight one serves both elements.
-        m.distortion = optical_model("GRISM").distortion
+        grism = optical_model("GRISM")
+        m.distortion = grism.distortion
+        m._rust.set_distortion_from(grism._rust)
     m.offset = TRACE_OFFSET.get(element.upper())
     return m
 

@@ -26,6 +26,7 @@ RUN_SH = """#!/bin/bash
 # extract OBS_ID...: frames/<obs_id>.npz for each frame, packed into frames_$KEY.tar.
 # reduce: unpack every frames_*.tar, combine, and find lines in the spectra and their negatives.
 set -u
+export RAYON_NUM_THREADS=1
 step=$1; shift
 if [ "$step" = extract ]; then
     key=$1; shift

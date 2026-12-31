@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from . import _core
 from .calib import (
     DEFAULT_TIE,
     ELEMENTS,
@@ -67,31 +68,25 @@ def cross_profile(cut: Cutout, traces: pd.DataFrame, nbands: int = 5, nstars: in
     """Stack the de-tilted cross-dispersion profiles of the brightest isolated stars, in nbands bands."""
     el = ELEMENTS[cut.element]
     d = np.where(cut.good(), cut.sci, np.nan)
-    ny, nx = d.shape
     t = traces[(traces.isolation < el.isolation[0]) & ~traces.crowded & traces.length.between(*el.length)]
     t = t.sort_values("flux", ascending=False).head(nstars)
     if t.empty:
         return CrossProfile.gaussian(box=el.box)
-    per_star = []
-    for s in t.itertuples():
-        yb, yr = s.y + s.blue, s.y + s.red
-        acc = [[] for _ in range(nbands)]
-        for r in range(int(np.ceil(min(yb, yr))), int(np.floor(max(yb, yr))) + 1):
-            xc = s.x + s.dx + s.tilt * (r - s.y)
-            xi = int(np.floor(xc))
-            if not (0 <= r < ny) or xi - 16 < 0 or xi + 17 > nx:
-                continue
-            cols = np.arange(xi - 16, xi + 17)
-            v = d[r, cols]
-            bg = np.nanmedian(np.r_[d[r, xi - 16:xi - 8], d[r, xi + 9:xi + 17]])
-            frac = (r - yb) / (yr - yb)
-            acc[min(int(frac * nbands), nbands - 1)].append(np.interp(GRID, cols - xc, v - bg))
-        if all(len(a) for a in acc):
-            per_star.append([_unit_box(np.nanmean(a, axis=0), el.box) for a in acc])
-    if not per_star:
+    prof, n_used = _core.extract_cross_profile(
+        np.ascontiguousarray(d, dtype=np.float64),
+        np.ascontiguousarray(GRID, dtype=np.float64),
+        np.ascontiguousarray(t.x.values, dtype=np.float64),
+        np.ascontiguousarray(t.y.values, dtype=np.float64),
+        np.ascontiguousarray(t.dx.values, dtype=np.float64),
+        np.ascontiguousarray(t.tilt.values, dtype=np.float64),
+        np.ascontiguousarray(t.blue.values, dtype=np.float64),
+        np.ascontiguousarray(t.red.values, dtype=np.float64),
+        int(nbands),
+        int(el.box),
+    )
+    if prof is None:
         return CrossProfile.gaussian(box=el.box)
-    prof = np.array([_unit_box(p, el.box) for p in np.nanmedian(np.array(per_star), axis=0)])
-    return CrossProfile(GRID, (np.arange(nbands) + 0.5) / nbands, prof, len(per_star))
+    return CrossProfile(GRID, (np.arange(nbands) + 0.5) / nbands, prof, int(n_used))
 
 
 @dataclass
@@ -256,25 +251,34 @@ def null_fluxes(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows: pd
     neighbour's trace gives fluxes many sigma from zero there, and as wrong a flux at the target.
     """
     model, (lo, hi) = default_model(host)
-    good = cut.good()
     use = rows[rows.frac.between(0, 1) & np.isfinite(rows.counts)]
-    flux, var = np.zeros(len(offsets)), np.zeros(len(offsets))
-    for r, frac, chi2r in zip(use.row.values - cut.y0, use.frac.values, use.chi2r.values):
-        xc = float(pos.x(r))
-        cols = np.arange(int(round(xc)) + lo, int(round(xc)) + hi + 1)
-        u = cols - xc
-        ok = good[r, cols]
-        A = _design(u, frac, profile, host, model)[ok] / cut.err[r, cols][ok, None]
-        d = cut.sci[r, cols][ok] / cut.err[r, cols][ok]
-        # Regress the rest of the model out of the data and of each trial source (Frisch-Waugh).
-        q = np.linalg.qr(A)[0]
-        T = np.array([profile.sample(frac, u - o) for o in offsets]).T[ok] / cut.err[r, cols][ok, None]
-        T = T - q @ (q.T @ T)
-        w = (T**2).sum(axis=0)
-        fine = w > 1e-12
-        flux[fine] += (T[:, fine] * (d - q @ (q.T @ d))[:, None]).sum(axis=0) / w[fine]
-        var[fine] += max(chi2r, 1.0) / w[fine]
-    return dict(offsets=list(map(float, offsets)), flux=flux.tolist(), err=np.sqrt(var).tolist())
+    off_arr = np.ascontiguousarray(offsets, dtype=np.float64)
+    hx = None if host is None else np.ascontiguousarray(host[0], dtype=np.float64)
+    hp = None if host is None else np.ascontiguousarray(host[1], dtype=np.float64)
+    flux, err = _core.extract_null_fluxes(
+        np.ascontiguousarray(cut.sci, dtype=np.float64),
+        np.ascontiguousarray(cut.err, dtype=np.float64),
+        np.ascontiguousarray(cut.good(), dtype=bool),
+        float(pos.x_direct),
+        float(pos.y_direct),
+        float(pos.dx),
+        float(pos.shift),
+        float(pos.tilt),
+        np.ascontiguousarray(use.row.values - cut.y0, dtype=np.int32),
+        np.ascontiguousarray(use.frac.values, dtype=np.float64),
+        np.ascontiguousarray(use.chi2r.values, dtype=np.float64),
+        np.ascontiguousarray(profile.grid, dtype=np.float64),
+        np.ascontiguousarray(profile.centres, dtype=np.float64),
+        np.ascontiguousarray(profile.profiles, dtype=np.float64),
+        hx,
+        hp,
+        "host" in model,
+        "linear" in model,
+        int(lo),
+        int(hi),
+        off_arr,
+    )
+    return dict(offsets=list(map(float, off_arr)), flux=flux.tolist(), err=err.tolist())
 
 
 def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=None, host=None,
@@ -294,42 +298,34 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
     if rows is None:
         pad = 15 if el.name == "PRISM" else 25
         rows = np.arange(int(min(pos.y_blue, pos.y_red)) - pad, int(max(pos.y_blue, pos.y_red)) + pad + 1)
-    good = cut.good()
-    ny, nx = cut.sci.shape
-    out = []
-    for r in rows:
-        rec = dict(row=int(r) + cut.y0, xc=np.nan, counts=np.nan, counts_err=np.nan, chi2r=np.nan, host=np.nan,
-                   frac=float(pos.frac(r)), nclip=0)
-        xc = float(pos.x(r))
-        cols = np.arange(int(round(xc)) + lo, int(round(xc)) + hi + 1)
-        if not (0 <= r < ny) or cols[0] < 0 or cols[-1] >= nx:
-            out.append(rec)
-            continue
-        u = cols - xc
-        A = _design(u, rec["frac"], profile, host, model)
-        dd, ee = cut.sci[r, cols], cut.err[r, cols]
-        ok = good[r, cols] & np.isfinite(A).all(1)
-        core = np.abs(u) < 2.5
-        if ok.sum() < max(12, A.shape[1] + 4) or not ok[core].all():
-            out.append(rec)
-            continue
-        cf, cov, chi2 = _wls(A[ok], dd[ok], ee[ok])
-        chi2r = chi2 / max(ok.sum() - A.shape[1], 1)
-        if neg_clip is not None:
-            z = (dd - A @ cf) / ee
-            # Scale by a robust spread: the outlier itself inflates chi2r and would hide itself.
-            z = z / max(1.4826 * float(np.median(np.abs(z[ok]))), 1.0)
-            low = ok & (z < -neg_clip)
-            if low.any() and (ok & ~low).sum() >= max(12, A.shape[1] + 4):
-                ok = ok & ~low
-                rec["nclip"] = int(low.sum())
-                cf, cov, chi2 = _wls(A[ok], dd[ok], ee[ok])
-                chi2r = chi2 / max(ok.sum() - A.shape[1], 1)
-        rec.update(xc=xc + cut.x0, counts=cf[0], counts_err=float(np.sqrt(cov[0, 0] * max(chi2r, 1.0))), chi2r=chi2r)
-        if host is not None and "host" in model:
-            rec["host"] = cf[1]
-        out.append(rec)
-    return pd.DataFrame(out)
+    hx = None if host is None else np.ascontiguousarray(host[0], dtype=np.float64)
+    hp = None if host is None else np.ascontiguousarray(host[1], dtype=np.float64)
+    res = _core.extract_rows_core(
+        np.ascontiguousarray(cut.sci, dtype=np.float64),
+        np.ascontiguousarray(cut.err, dtype=np.float64),
+        np.ascontiguousarray(cut.good(), dtype=bool),
+        int(cut.x0),
+        int(cut.y0),
+        float(pos.x_direct),
+        float(pos.y_direct),
+        float(pos.dx),
+        float(pos.shift),
+        float(pos.tilt),
+        float(pos.y_blue),
+        float(pos.y_red),
+        np.ascontiguousarray(rows, dtype=np.int32),
+        np.ascontiguousarray(profile.grid, dtype=np.float64),
+        np.ascontiguousarray(profile.centres, dtype=np.float64),
+        np.ascontiguousarray(profile.profiles, dtype=np.float64),
+        hx,
+        hp,
+        "host" in model,
+        "linear" in model,
+        int(lo),
+        int(hi),
+        None if neg_clip is None else float(neg_clip),
+    )
+    return pd.DataFrame(res)
 
 
 def solve_rows(element: str, detector: str, y_blue: float, y_red: float, fallback: RowSolution | None,

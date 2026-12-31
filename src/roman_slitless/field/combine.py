@@ -15,14 +15,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .. import gdps
+from .. import _core, gdps
 
 GRID = np.arange(1000.0, 1930.0 + 0.5, 1.0)  # nm
 ROW_SHIFT = 0.55
-TO_CGS = 100.0 * 1e19  # W m^-2 nm^-1 -> 1e-19 erg s^-1 cm^-2 A^-1
-MIN_SENS = 0.05  # of the detector's peak sensitivity
-MAX_GAP = 1.5  # nm; grid points farther than this from a good row stay empty
-MIN_POINTS = 50
+TO_CGS = _core.COMBINE_TO_CGS  # W m^-2 nm^-1 -> 1e-19 erg s^-1 cm^-2 A^-1
+MIN_SENS = _core.COMBINE_MIN_SENS  # of the detector's peak sensitivity
+MAX_GAP = _core.COMBINE_MAX_GAP  # nm; grid points farther than this from a good row stay empty
+MIN_POINTS = _core.COMBINE_MIN_POINTS
 
 log = logging.getLogger(__name__)
 
@@ -34,46 +34,34 @@ def frame_spectrum(row0, counts, var, ty, lam_um, detector, row_shift=ROW_SHIFT,
     """
     wl_t, sens_t = gdps.absflux(detector)
     step_t = np.gradient(wl_t)
-    rows = np.arange(row0, row0 + len(counts)) - row_shift
-    lam = np.interp(rows, ty, lam_um * 1000.0, left=np.nan, right=np.nan)
-    dlam = np.gradient(lam) if len(lam) > 1 else np.full_like(lam, np.nan)
-    sens = np.interp(lam, wl_t, sens_t, left=np.nan, right=np.nan) * dlam / np.interp(lam, wl_t, step_t)
-    sens = np.where(sens > MIN_SENS * sens_t.max(), sens, np.nan)
-    fl, er = counts / sens * TO_CGS, np.sqrt(var) / sens * TO_CGS
-    bad = ~np.isfinite(fl) | ~np.isfinite(er) | ~np.isfinite(lam)
-    if (~bad).sum() < MIN_POINTS:
-        return None
-    o = np.argsort(np.where(bad, np.inf, lam))
-    o = o[~bad[o]]
-    lo = lam[o]
-    F, E = np.full(len(grid), np.nan), np.full(len(grid), np.nan)
-    g = (grid >= lo[0]) & (grid <= lo[-1])
-    F[g], E[g] = np.interp(grid[g], lo, fl[o]), np.interp(grid[g], lo, er[o])
-    j = np.clip(np.searchsorted(lo, grid), 1, len(lo) - 1)
-    gap = np.minimum(np.abs(grid - lo[j - 1]), np.abs(lo[j] - grid))
-    F[gap > MAX_GAP], E[gap > MAX_GAP] = np.nan, np.nan
-    return F, E, lam
+    return _core.field_frame_spectrum(
+        int(row0),
+        np.ascontiguousarray(counts, dtype=np.float64),
+        np.ascontiguousarray(var, dtype=np.float64),
+        np.ascontiguousarray(ty, dtype=np.float64),
+        np.ascontiguousarray(lam_um, dtype=np.float64),
+        np.ascontiguousarray(wl_t, dtype=np.float64),
+        np.ascontiguousarray(sens_t, dtype=np.float64),
+        np.ascontiguousarray(step_t, dtype=np.float64),
+        float(row_shift),
+        np.ascontiguousarray(grid, dtype=np.float64),
+    )
 
 
 def _on_grid(lam, v, grid):
-    ok = np.isfinite(lam)
-    o = np.argsort(lam[ok])
-    return np.interp(grid, lam[ok][o], v[ok][o].astype(float), left=0, right=0)
+    return _core.field_on_grid(
+        np.ascontiguousarray(lam, dtype=np.float64),
+        np.ascontiguousarray(v, dtype=np.float64),
+        np.ascontiguousarray(grid, dtype=np.float64),
+    )
 
 
 def stack(F, E):
     """Inverse-variance mean over frames (rows of F, E); with three or more, single-frame outliers drop out."""
-    w = np.where(np.isfinite(F) & np.isfinite(E) & (E > 0), 1 / np.where(E > 0, E, 1) ** 2, 0)
-    if len(F) >= 3:
-        with np.errstate(invalid="ignore"):
-            med = np.nanmedian(np.where(w > 0, F, np.nan), 0)
-            out = ((w > 0).sum(0) >= 3) & (np.abs(F - med) > np.maximum(5 * E, 0.3 * np.abs(med)))
-        w = np.where(out, 0, w)
-    ws = w.sum(0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        flux = np.where(ws > 0, (np.nan_to_num(F) * w).sum(0) / ws, np.nan)
-        err = np.where(ws > 0, 1 / np.sqrt(ws), np.nan)
-    return flux, err, (w > 0).sum(0)
+    return _core.field_stack(
+        np.ascontiguousarray(F, dtype=np.float64),
+        np.ascontiguousarray(E, dtype=np.float64),
+    )
 
 
 def _frame_files(field: Path) -> list[Path]:

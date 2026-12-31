@@ -21,7 +21,7 @@ import pandas as pd
 import requests
 from scipy.spatial import cKDTree
 
-from .. import catalogs
+from .. import _core, catalogs
 from ..mast import parse_polygon, tap
 from . import imaging
 
@@ -79,19 +79,14 @@ def datalab(query: str, tries: int = 8) -> pd.DataFrame:
 
 def inside(vertices: np.ndarray, ra, dec) -> np.ndarray:
     """Vectorised point-in-polygon test in the tangent plane at the polygon's centre."""
-    ra, dec = np.atleast_1d(np.asarray(ra, float)), np.atleast_1d(np.asarray(dec, float))
-    ra0, dec0 = vertices[:, 0].mean(), vertices[:, 1].mean()
-    c = np.cos(np.radians(dec0))
-    vx, vy = ((vertices[:, 0] - ra0 + 180) % 360 - 180) * c, vertices[:, 1] - dec0
-    px, py = ((ra - ra0 + 180) % 360 - 180) * c, dec - dec0
-    out = np.zeros(len(ra), bool)
-    for i in range(len(vx)):
-        j = i - 1
-        cross = (vy[i] > py) != (vy[j] > py)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            xint = vx[i] + (py - vy[i]) * (vx[j] - vx[i]) / (vy[j] - vy[i])
-        out ^= cross & (px < xint)
-    return out
+    v = np.asarray(vertices, dtype=np.float64)
+    ra_a, dec_a = np.broadcast_arrays(np.atleast_1d(np.asarray(ra, float)), np.atleast_1d(np.asarray(dec, float)))
+    return _core.imaging_inside_polygon(
+        np.ascontiguousarray(v[:, 0], dtype=np.float64),
+        np.ascontiguousarray(v[:, 1], dtype=np.float64),
+        np.ascontiguousarray(ra_a, dtype=np.float64),
+        np.ascontiguousarray(dec_a, dtype=np.float64),
+    )
 
 
 def in_footprint(exp: pd.DataFrame, ra, dec) -> np.ndarray:
