@@ -9,8 +9,10 @@ of a 207 MB file, in about 15 s.
 
 ## Install
 
-The package needs Python 3.11 or later; the `python3` that ships with macOS is older, so make
-an environment first, with conda or with a Python from python.org or Homebrew. With pip:
+The package needs Python 3.11 or later and a Rust toolchain (cargo/rustc, e.g. from
+[rustup.rs](https://rustup.rs/)) to compile the Rust numerical core when installing from source.
+The `python3` that ships with macOS is older, so make an environment first, with conda or with a
+Python from python.org or Homebrew. With pip:
 
 ```bash
 conda create -n roman-slitless python=3.12    # or: python3.12 -m venv roman-slitless-env

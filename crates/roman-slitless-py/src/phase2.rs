@@ -8,6 +8,8 @@ use pyo3::types::PyDict;
 
 use roman_slitless_core::{extract, field_imaging, geometry, ramp};
 
+use crate::run_guarded;
+
 // ============================================================================
 // Ramp (Phase 2)
 // ============================================================================
@@ -23,11 +25,24 @@ fn ramp_ols_slope<'py>(
     let (nr, ny, nx) = (shape[0], shape[1], shape[2]);
     let v_s = v.as_slice()?;
     let t_s = t.as_slice()?;
+    if t_s.len() != nr || nr < 2 {
+        return Err(PyValueError::new_err(format!(
+            "need >= 2 resultants and one time per resultant ({nr} resultants, {} times)",
+            t_s.len()
+        )));
+    }
     let ok_vec: Option<Vec<u8>> = match &ok {
-        Some(m) => Some(m.as_slice()?.iter().map(|&b| u8::from(b)).collect()),
+        Some(m) => {
+            if m.shape() != shape {
+                return Err(PyValueError::new_err("ok shape must match v"));
+            }
+            Some(m.as_slice()?.iter().map(|&b| u8::from(b)).collect())
+        }
         None => None,
     };
-    let out = py.allow_threads(|| ramp::ols_slope_f32(v_s, ok_vec.as_deref(), nr, ny, nx, t_s));
+    let out = run_guarded(py, || {
+        Ok(ramp::ols_slope_f32(v_s, ok_vec.as_deref(), nr, ny, nx, t_s))
+    })?;
     let arr = ndarray::Array2::from_shape_vec((ny, nx), out)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
@@ -47,13 +62,35 @@ fn ramp_jump_slope<'py>(
     let (nr, ny, nx) = (shape[0], shape[1], shape[2]);
     let v_s = v.as_slice()?;
     let t_s = t.as_slice()?;
+    if t_s.len() != nr || nr < 2 {
+        return Err(PyValueError::new_err(format!(
+            "need >= 2 resultants and one time per resultant ({nr} resultants, {} times)",
+            t_s.len()
+        )));
+    }
     let ok_vec: Option<Vec<u8>> = match &ok {
-        Some(m) => Some(m.as_slice()?.iter().map(|&b| u8::from(b)).collect()),
+        Some(m) => {
+            if m.shape() != shape {
+                return Err(PyValueError::new_err("ok shape must match v"));
+            }
+            Some(m.as_slice()?.iter().map(|&b| u8::from(b)).collect())
+        }
         None => None,
     };
-    let (r, nj) = py.allow_threads(|| {
-        ramp::jump_slope_f32(v_s, ok_vec.as_deref(), nr, ny, nx, 0, nx, t_s, nsig, read_noise)
-    });
+    let (r, nj) = run_guarded(py, || {
+        Ok(ramp::jump_slope_f32(
+            v_s,
+            ok_vec.as_deref(),
+            nr,
+            ny,
+            nx,
+            0,
+            nx,
+            t_s,
+            nsig,
+            read_noise,
+        ))
+    })?;
     let r2 = ndarray::Array2::from_shape_vec((ny, nx), r)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let j2 = ndarray::Array2::from_shape_vec((ny, nx), nj)
@@ -84,12 +121,36 @@ fn ramp_rate_image<'py>(
     let (nr, ny, nx) = (shape[0], shape[1], shape[2]);
     let cube_s = cube.as_slice()?;
     let t_s = t.as_slice()?;
+    if t_s.len() != nr || nr < 2 {
+        return Err(PyValueError::new_err(format!(
+            "need >= 2 resultants and one time per resultant ({nr} resultants, {} times)",
+            t_s.len()
+        )));
+    }
+    if c0 > c1 || c1 > nx {
+        return Err(PyValueError::new_err(format!(
+            "columns ({c0}, {c1}) outside 0..{nx}"
+        )));
+    }
+    if (do_refpix || do_channels) && !nx.is_multiple_of(ramp::CHAN) {
+        return Err(PyValueError::new_err(format!(
+            "rows must be full width (a multiple of {} columns), got {nx}",
+            ramp::CHAN
+        )));
+    }
     let sm_vec: Option<Vec<u8>> = match &source_mask {
-        Some(m) => Some(m.as_slice()?.iter().map(|&b| u8::from(b)).collect()),
+        Some(m) => {
+            if m.shape() != [ny, nx] {
+                return Err(PyValueError::new_err(
+                    "source_mask shape must match (ny, nx)",
+                ));
+            }
+            Some(m.as_slice()?.iter().map(|&b| u8::from(b)).collect())
+        }
         None => None,
     };
-    let res = py.allow_threads(|| {
-        ramp::rate_image(
+    let res = run_guarded(py, || {
+        Ok(ramp::rate_image(
             cube_s,
             nr,
             ny,
@@ -107,8 +168,8 @@ fn ramp_rate_image<'py>(
             nsig,
             read_noise,
             gain,
-        )
-    });
+        ))
+    })?;
     let nw = c1 - c0;
     let out = PyDict::new(py);
     out.set_item(
@@ -167,20 +228,35 @@ fn geom_seed_dx<'py>(
     let d_s = d.as_slice()?;
     let xs_s = xs.as_slice()?;
     let ys_s = ys.as_slice()?;
+    if xs_s.len() != ys_s.len() {
+        return Err(PyValueError::new_err("xs and ys must have the same length"));
+    }
+    if search.0 > search.1 {
+        return Err(PyValueError::new_err("search lo must be <= hi"));
+    }
     let sl_s = slopes.as_slice()?;
     let c_s = match &centre {
-        Some(c) => Some(c.as_slice()?),
+        Some(c) => {
+            let s = c.as_slice()?;
+            if s.len() != xs_s.len() {
+                return Err(PyValueError::new_err("centre length must match xs"));
+            }
+            Some(s)
+        }
         None => None,
     };
     let win_vec: Option<Vec<(f64, f64)>> = match &windows {
         Some(w) => {
+            if w.shape() != [xs_s.len(), 2] {
+                return Err(PyValueError::new_err("windows shape must be (len(xs), 2)"));
+            }
             let s = w.as_slice()?;
             Some(s.chunks_exact(2).map(|p| (p[0], p[1])).collect())
         }
         None => None,
     };
-    Ok(py.allow_threads(|| {
-        geometry::seed_dx(
+    run_guarded(py, || {
+        Ok(geometry::seed_dx(
             d_s,
             ny,
             nx,
@@ -192,8 +268,8 @@ fn geom_seed_dx<'py>(
             c_s,
             win_vec.as_deref(),
             search,
-        )
-    }))
+        ))
+    })
 }
 
 #[pyfunction]
@@ -206,10 +282,17 @@ fn geom_trace_line<'py>(
     half: i32,
     nsig: f64,
 ) -> PyResult<Option<(f64, f64)>> {
+    if half < 0 {
+        return Err(PyValueError::new_err("half must be >= 0"));
+    }
     let shape = d.shape();
     let (ny, nx) = (shape[0], shape[1]);
     let d_s = d.as_slice()?;
-    Ok(py.allow_threads(|| geometry::trace_line(d_s, ny, nx, xc, r_start, r_end, half, nsig)))
+    run_guarded(py, || {
+        Ok(geometry::trace_line(
+            d_s, ny, nx, xc, r_start, r_end, half, nsig,
+        ))
+    })
 }
 
 #[pyfunction]
@@ -222,27 +305,45 @@ fn geom_box_profile<'py>(
     half: i32,
     side: (i32, i32),
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    if half < 0 || side.0 > side.1 {
+        return Err(PyValueError::new_err("invalid half or side bounds"));
+    }
     let shape = d.shape();
     let (ny, nx) = (shape[0], shape[1]);
     let d_s = d.as_slice()?;
     let r_s = rows.as_slice()?;
-    let out = py.allow_threads(|| geometry::box_profile(d_s, ny, nx, (c0, c1), r_s, half, side));
+    let out = run_guarded(py, || {
+        Ok(geometry::box_profile(
+            d_s,
+            ny,
+            nx,
+            (c0, c1),
+            r_s,
+            half,
+            side,
+        ))
+    })?;
     Ok(out.into_pyarray(py))
 }
 
 #[pyfunction]
 fn geom_edge_crossings<'py>(
+    py: Python<'py>,
     prof: PyReadonlyArray1<'py, f64>,
     rows: PyReadonlyArray1<'py, f64>,
     smooth: usize,
     plateau: (usize, usize),
 ) -> PyResult<(f64, f64)> {
-    Ok(geometry::edge_crossings(
-        prof.as_slice()?,
-        rows.as_slice()?,
-        smooth,
-        plateau,
-    ))
+    let p_s = prof.as_slice()?;
+    let r_s = rows.as_slice()?;
+    if p_s.len() != r_s.len() {
+        return Err(PyValueError::new_err(
+            "prof and rows must have the same length",
+        ));
+    }
+    run_guarded(py, || {
+        Ok(geometry::edge_crossings(p_s, r_s, smooth, plateau))
+    })
 }
 
 #[pyfunction]
@@ -257,7 +358,7 @@ fn geom_isolation<'py>(
     let (ny, nx) = (shape[0], shape[1]);
     let d_s = d.as_slice()?;
     let r_s = rows.as_slice()?;
-    Ok(py.allow_threads(|| geometry::isolation(d_s, ny, nx, (c0, c1), r_s)))
+    run_guarded(py, || Ok(geometry::isolation(d_s, ny, nx, (c0, c1), r_s)))
 }
 
 #[pyfunction]
@@ -269,7 +370,15 @@ fn geom_plane_fit<'py>(
     clip: f64,
     min_n: usize,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, f64, usize)> {
-    let (c, rms, n) = geometry::plane_fit(x.as_slice()?, y.as_slice()?, v.as_slice()?, clip, min_n);
+    let x_s = x.as_slice()?;
+    let y_s = y.as_slice()?;
+    let v_s = v.as_slice()?;
+    if x_s.len() != y_s.len() || x_s.len() != v_s.len() {
+        return Err(PyValueError::new_err(
+            "x, y, and v must have the same length",
+        ));
+    }
+    let (c, rms, n) = run_guarded(py, || Ok(geometry::plane_fit(x_s, y_s, v_s, clip, min_n)))?;
     Ok((c.to_vec().into_pyarray(py), rms, n))
 }
 
@@ -297,15 +406,24 @@ fn geom_measure_stars<'py>(
     let ys_s = ys.as_slice()?;
     let m_s = mags.as_slice()?;
     let dx_s = dx_pred.as_slice()?;
+    let n = xs_s.len();
+    if ys_s.len() != n || m_s.len() != n || dx_s.len() != n {
+        return Err(PyValueError::new_err(
+            "xs, ys, mags, and dx_pred must have the same length",
+        ));
+    }
     let win_vec: Option<Vec<(f64, f64)>> = match &windows {
         Some(w) => {
+            if w.shape() != [n, 2] {
+                return Err(PyValueError::new_err("windows shape must be (len(xs), 2)"));
+            }
             let s = w.as_slice()?;
             Some(s.chunks_exact(2).map(|p| (p[0], p[1])).collect())
         }
         None => None,
     };
-    let rows = py.allow_threads(|| {
-        geometry::measure_stars(
+    let rows = run_guarded(py, || {
+        Ok(geometry::measure_stars(
             d_s,
             ny,
             nx,
@@ -320,21 +438,21 @@ fn geom_measure_stars<'py>(
             el_plateau,
             isolation_mag,
             win_vec.as_deref(),
-        )
-    });
-    let n = rows.len();
-    let mut index = Vec::with_capacity(n);
-    let mut x = Vec::with_capacity(n);
-    let mut y = Vec::with_capacity(n);
-    let mut mag = Vec::with_capacity(n);
-    let mut dx = Vec::with_capacity(n);
-    let mut tilt = Vec::with_capacity(n);
-    let mut blue = Vec::with_capacity(n);
-    let mut red = Vec::with_capacity(n);
-    let mut length = Vec::with_capacity(n);
-    let mut flux = Vec::with_capacity(n);
-    let mut iso = Vec::with_capacity(n);
-    let mut crowded = Vec::with_capacity(n);
+        ))
+    })?;
+    let nr = rows.len();
+    let mut index = Vec::with_capacity(nr);
+    let mut x = Vec::with_capacity(nr);
+    let mut y = Vec::with_capacity(nr);
+    let mut mag = Vec::with_capacity(nr);
+    let mut dx = Vec::with_capacity(nr);
+    let mut tilt = Vec::with_capacity(nr);
+    let mut blue = Vec::with_capacity(nr);
+    let mut red = Vec::with_capacity(nr);
+    let mut length = Vec::with_capacity(nr);
+    let mut flux = Vec::with_capacity(nr);
+    let mut iso = Vec::with_capacity(nr);
+    let mut crowded = Vec::with_capacity(nr);
     for r in rows {
         index.push(r.index as i64);
         x.push(r.x);
@@ -384,6 +502,11 @@ fn extract_cross_profile<'py>(
     nbands: usize,
     el_box: i32,
 ) -> PyResult<(Option<Bound<'py, PyArray2<f64>>>, usize)> {
+    if nbands == 0 || el_box < 0 {
+        return Err(PyValueError::new_err(
+            "nbands must be > 0 and el_box must be >= 0",
+        ));
+    }
     let shape = d.shape();
     let (ny, nx) = (shape[0], shape[1]);
     let d_s = d.as_slice()?;
@@ -394,12 +517,23 @@ fn extract_cross_profile<'py>(
     let st_s = star_tilt.as_slice()?;
     let sb_s = star_blue.as_slice()?;
     let sr_s = star_red.as_slice()?;
+    let ns = sx_s.len();
+    if sy_s.len() != ns
+        || sdx_s.len() != ns
+        || st_s.len() != ns
+        || sb_s.len() != ns
+        || sr_s.len() != ns
+    {
+        return Err(PyValueError::new_err(
+            "star arrays must all have the same length",
+        ));
+    }
     let ng = g_s.len();
-    let (flat, nstars) = py.allow_threads(|| {
-        extract::build_cross_profile(
+    let (flat, nstars) = run_guarded(py, || {
+        Ok(extract::build_cross_profile(
             d_s, ny, nx, g_s, sx_s, sy_s, sdx_s, st_s, sb_s, sr_s, nbands, el_box,
-        )
-    });
+        ))
+    })?;
     if nstars == 0 {
         return Ok((None, 0));
     }
@@ -438,20 +572,42 @@ fn extract_rows_core<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let shape = sci.shape();
     let (ny, nx) = (shape[0], shape[1]);
+    if err.shape() != shape || good.shape() != shape {
+        return Err(PyValueError::new_err(
+            "sci, err, and good must have the same shape",
+        ));
+    }
+    if win_lo > win_hi {
+        return Err(PyValueError::new_err("win_lo must be <= win_hi"));
+    }
     let sci_s = sci.as_slice()?;
     let err_s = err.as_slice()?;
     let good_u8: Vec<u8> = good.as_slice()?.iter().map(|&b| u8::from(b)).collect();
     let rows_s = rows.as_slice()?;
     let grid_s = grid.as_slice()?;
     let cen_s = centres.as_slice()?;
+    if profiles.shape() != [cen_s.len(), grid_s.len()] || cen_s.is_empty() {
+        return Err(PyValueError::new_err(
+            "profiles shape must match (len(centres), len(grid))",
+        ));
+    }
     let prof_s = profiles.as_slice()?;
     let host_pair = match (&host_x, &host_p) {
-        (Some(hx), Some(hp)) => Some((hx.as_slice()?, hp.as_slice()?)),
+        (Some(hx), Some(hp)) => {
+            let hxs = hx.as_slice()?;
+            let hps = hp.as_slice()?;
+            if hxs.len() != hps.len() {
+                return Err(PyValueError::new_err(
+                    "host_x and host_p must have the same length",
+                ));
+            }
+            Some((hxs, hps))
+        }
         _ => None,
     };
 
-    let recs = py.allow_threads(|| {
-        extract::extract_rows(
+    let recs = run_guarded(py, || {
+        Ok(extract::extract_rows(
             sci_s,
             err_s,
             &good_u8,
@@ -476,8 +632,8 @@ fn extract_rows_core<'py>(
             win_lo,
             win_hi,
             neg_clip,
-        )
-    });
+        ))
+    })?;
 
     let n = recs.len();
     let mut row = Vec::with_capacity(n);
@@ -536,23 +692,51 @@ fn extract_null_fluxes<'py>(
     win_hi: i32,
     offsets: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    let nx = sci.shape()[1];
+    let shape = sci.shape();
+    let nx = shape[1];
+    if err.shape() != shape || good.shape() != shape {
+        return Err(PyValueError::new_err(
+            "sci, err, and good must have the same shape",
+        ));
+    }
+    if win_lo > win_hi {
+        return Err(PyValueError::new_err("win_lo must be <= win_hi"));
+    }
     let sci_s = sci.as_slice()?;
     let err_s = err.as_slice()?;
     let good_u8: Vec<u8> = good.as_slice()?.iter().map(|&b| u8::from(b)).collect();
     let ur = use_rows.as_slice()?;
     let uf = use_fracs.as_slice()?;
     let uc = use_chi2r.as_slice()?;
+    if ur.len() != uf.len() || ur.len() != uc.len() {
+        return Err(PyValueError::new_err(
+            "use_rows, use_fracs, and use_chi2r must have the same length",
+        ));
+    }
     let g_s = grid.as_slice()?;
     let c_s = centres.as_slice()?;
+    if profiles.shape() != [c_s.len(), g_s.len()] || c_s.is_empty() {
+        return Err(PyValueError::new_err(
+            "profiles shape must match (len(centres), len(grid))",
+        ));
+    }
     let p_s = profiles.as_slice()?;
     let off_s = offsets.as_slice()?;
     let host_pair = match (&host_x, &host_p) {
-        (Some(hx), Some(hp)) => Some((hx.as_slice()?, hp.as_slice()?)),
+        (Some(hx), Some(hp)) => {
+            let hxs = hx.as_slice()?;
+            let hps = hp.as_slice()?;
+            if hxs.len() != hps.len() {
+                return Err(PyValueError::new_err(
+                    "host_x and host_p must have the same length",
+                ));
+            }
+            Some((hxs, hps))
+        }
         _ => None,
     };
-    let (fl, er) = py.allow_threads(|| {
-        extract::null_fluxes(
+    let (fl, er) = run_guarded(py, || {
+        Ok(extract::null_fluxes(
             sci_s,
             err_s,
             &good_u8,
@@ -574,8 +758,8 @@ fn extract_null_fluxes<'py>(
             win_lo,
             win_hi,
             off_s,
-        )
-    });
+        ))
+    })?;
     Ok((fl.into_pyarray(py), er.into_pyarray(py)))
 }
 
@@ -591,7 +775,16 @@ fn imaging_tangent<'py>(
     ra0: f64,
     dec0: f64,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    let (x, y) = field_imaging::tangent(ra.as_slice()?, dec.as_slice()?, ra0, dec0);
+    let ra_s = ra.as_slice()?;
+    let dec_s = dec.as_slice()?;
+    if ra_s.len() != dec_s.len() {
+        return Err(PyValueError::new_err(format!(
+            "ra ({}) and dec ({}) must have the same length",
+            ra_s.len(),
+            dec_s.len()
+        )));
+    }
+    let (x, y) = run_guarded(py, || Ok(field_imaging::tangent(ra_s, dec_s, ra0, dec0)))?;
     Ok((x.into_pyarray(py), y.into_pyarray(py)))
 }
 
@@ -603,7 +796,16 @@ fn imaging_untangent<'py>(
     ra0: f64,
     dec0: f64,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    let (ra, dec) = field_imaging::untangent(x.as_slice()?, y.as_slice()?, ra0, dec0);
+    let x_s = x.as_slice()?;
+    let y_s = y.as_slice()?;
+    if x_s.len() != y_s.len() {
+        return Err(PyValueError::new_err(format!(
+            "x ({}) and y ({}) must have the same length",
+            x_s.len(),
+            y_s.len()
+        )));
+    }
+    let (ra, dec) = run_guarded(py, || Ok(field_imaging::untangent(x_s, y_s, ra0, dec0)))?;
     Ok((ra.into_pyarray(py), dec.into_pyarray(py)))
 }
 
@@ -615,7 +817,18 @@ fn imaging_inside_polygon<'py>(
     ra: PyReadonlyArray1<'py, f64>,
     dec: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
-    let out = field_imaging::inside_polygon(vx.as_slice()?, vy.as_slice()?, ra.as_slice()?, dec.as_slice()?);
+    let vx_s = vx.as_slice()?;
+    let vy_s = vy.as_slice()?;
+    let ra_s = ra.as_slice()?;
+    let dec_s = dec.as_slice()?;
+    if vx_s.len() != vy_s.len() || ra_s.len() != dec_s.len() {
+        return Err(PyValueError::new_err(
+            "vertex and coordinate arrays must have matching lengths",
+        ));
+    }
+    let out = run_guarded(py, || {
+        Ok(field_imaging::inside_polygon(vx_s, vy_s, ra_s, dec_s))
+    })?;
     Ok(out.into_pyarray(py))
 }
 
@@ -627,18 +840,38 @@ fn imaging_gaia_tie<'py>(
     gx: PyReadonlyArray1<'py, f64>,
     gy: PyReadonlyArray1<'py, f64>,
     radius: f64,
-) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>, usize, f64)>> {
+) -> PyResult<
+    Option<(
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        usize,
+        f64,
+    )>,
+> {
     let xs = x.as_slice()?;
     let ys = y.as_slice()?;
     let gxs = gx.as_slice()?;
     let gys = gy.as_slice()?;
-    let res = py.allow_threads(|| field_imaging::gaia_tie(xs, ys, gxs, gys, radius));
+    if xs.len() != ys.len() || gxs.len() != gys.len() {
+        return Err(PyValueError::new_err(
+            "coordinate pairs must have matching lengths",
+        ));
+    }
+    if !(radius > 0.0) {
+        return Err(PyValueError::new_err("radius must be positive"));
+    }
+    let res = run_guarded(py, || Ok(field_imaging::gaia_tie(xs, ys, gxs, gys, radius)))?;
     match res {
         None => Ok(None),
         Some((a, t, n, rms)) => {
             let a2 = ndarray::Array2::from_shape_vec((2, 2), a.to_vec())
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            Ok(Some((a2.into_pyarray(py), t.to_vec().into_pyarray(py), n, rms)))
+            Ok(Some((
+                a2.into_pyarray(py),
+                t.to_vec().into_pyarray(py),
+                n,
+                rms,
+            )))
         }
     }
 }
@@ -657,7 +890,9 @@ fn imaging_group<'py>(
     let ys = y.as_slice()?;
     let ss = snr.as_slice()?;
     let rs = r50.as_slice()?;
-    let out = py.allow_threads(|| field_imaging::group_detections(xs, ys, ss, rs, link_lo, link_hi));
+    let out = run_guarded(py, || {
+        field_imaging::group_detections(xs, ys, ss, rs, link_lo, link_hi)
+    })?;
     Ok(out.into_pyarray(py))
 }
 
@@ -670,12 +905,18 @@ fn imaging_match<'py>(
     dec2: PyReadonlyArray1<'py, f64>,
     radius: f64,
 ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
-    let (r1, d1, r2, d2) = (ra1.as_slice()?, dec1.as_slice()?, ra2.as_slice()?, dec2.as_slice()?);
-    let (i, j) = py.allow_threads(|| field_imaging::match_mutual(r1, d1, r2, d2, radius));
+    let (r1, d1, r2, d2) = (
+        ra1.as_slice()?,
+        dec1.as_slice()?,
+        ra2.as_slice()?,
+        dec2.as_slice()?,
+    );
+    let (i, j) = run_guarded(py, || field_imaging::match_mutual(r1, d1, r2, d2, radius))?;
     Ok((i.into_pyarray(py), j.into_pyarray(py)))
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 fn imaging_fragments<'py>(
     py: Python<'py>,
     ra: PyReadonlyArray1<'py, f64>,
@@ -693,7 +934,17 @@ fn imaging_fragments<'py>(
         shape_r.as_slice()?,
         gaia_id.as_slice()?,
     );
-    let out = py.allow_threads(|| field_imaging::fragments(r, d, m, sr, g, k_factor, min_reach));
+    let n = r.len();
+    if d.len() != n || m.len() != n || sr.len() != n || g.len() != n {
+        return Err(PyValueError::new_err(
+            "source arrays must all have the same length",
+        ));
+    }
+    let out = run_guarded(py, || {
+        Ok(field_imaging::fragments(
+            r, d, m, sr, g, k_factor, min_reach,
+        ))
+    })?;
     Ok(out.into_pyarray(py))
 }
 
@@ -714,7 +965,14 @@ fn imaging_near_bright_star<'py>(
         gaia_dec.as_slice()?,
         gaia_mag.as_slice()?,
     );
-    let out = py.allow_threads(|| field_imaging::near_bright_star(sr, sd, gr, gd, gm, star_g));
+    if sr.len() != sd.len() || gr.len() != gd.len() || gr.len() != gm.len() {
+        return Err(PyValueError::new_err(
+            "source and gaia arrays must have matching lengths",
+        ));
+    }
+    let out = run_guarded(py, || {
+        Ok(field_imaging::near_bright_star(sr, sd, gr, gd, gm, star_g))
+    })?;
     Ok(out.into_pyarray(py))
 }
 

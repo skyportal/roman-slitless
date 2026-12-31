@@ -10,5 +10,4 @@ libm = "0.2"
 nalgebra = "0.33"
 ndarray = "0.16"
 rayon = "1.10"
-serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+yaml-rust2 = "0.10"

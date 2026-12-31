@@ -113,7 +113,14 @@ impl CompactSource {
 }
 
 /// Paint (`sign = 1.0`) or erase (`sign = -1.0`) one source's model `s_counts` into `img` (ny x nx).
-pub fn paint_f32(img: &mut [f32], ny: usize, nx: usize, src: &CompactSource, s_counts: &[f64], sign: f64) {
+pub fn paint_f32(
+    img: &mut [f32],
+    ny: usize,
+    nx: usize,
+    src: &CompactSource,
+    s_counts: &[f64],
+    sign: f64,
+) {
     let h = src.model_half();
     let inv_s1 = INV_SQRT2 / src.sigma;
     let inv_s2 = INV_SQRT2 / src.sigma.hypot(4.0);
@@ -144,7 +151,14 @@ pub fn paint_f32(img: &mut [f32], ny: usize, nx: usize, src: &CompactSource, s_c
     }
 }
 
-pub fn paint_f64(img: &mut [f64], ny: usize, nx: usize, src: &CompactSource, s_counts: &[f64], sign: f64) {
+pub fn paint_f64(
+    img: &mut [f64],
+    ny: usize,
+    nx: usize,
+    src: &CompactSource,
+    s_counts: &[f64],
+    sign: f64,
+) {
     let h = src.model_half();
     let inv_s1 = INV_SQRT2 / src.sigma;
     let inv_s2 = INV_SQRT2 / src.sigma.hypot(4.0);
@@ -275,7 +289,13 @@ pub fn box_extract_one(
         let s_row = s_own.map_or(0.0, |s| s[k]);
 
         // Precompute box profile values (telescoping erf) and max_pbox for bright threshold
-        eval_profile_contiguous(inv_s1, inv_s2, ((xc - src.half) as f64) - xr, n_box, &mut pbox_buf);
+        eval_profile_contiguous(
+            inv_s1,
+            inv_s2,
+            ((xc - src.half) as f64) - xr,
+            n_box,
+            &mut pbox_buf,
+        );
         let mut max_pbox = 0.0_f64;
         for &p in &pbox_buf {
             if p > max_pbox {
@@ -342,7 +362,13 @@ pub fn box_extract_one(
                 (src.half + SIDE_LO, src.half + SIDE_HI)
             };
             if model.is_some() {
-                eval_profile_contiguous(inv_s1, inv_s2, ((xc + d0) as f64) - xr, n_side_half, &mut pside_buf);
+                eval_profile_contiguous(
+                    inv_s1,
+                    inv_s2,
+                    ((xc + d0) as f64) - xr,
+                    n_side_half,
+                    &mut pside_buf,
+                );
             }
             for (si, dx) in (d0..=d1).enumerate() {
                 let col = (xc + dx) as usize;
@@ -400,7 +426,8 @@ pub fn box_extract_one(
         let right_med = median_in_place(&mut sd_right);
         let e_side = median_in_place(&mut eside_vals);
 
-        let se = 1.25 * e_side.sqrt() * (1.0 / (nl.max(1) as f64) + 1.0 / (nr.max(1) as f64)).sqrt();
+        let se =
+            1.25 * e_side.sqrt() * (1.0 / (nl.max(1) as f64) + 1.0 / (nr.max(1) as f64)).sqrt();
         let pg = sum_pg / src.box_frac[k];
         let ng_f = ngood as f64;
         let cc = (sum_box - ng_f * bg) / pg;
@@ -455,8 +482,72 @@ pub fn box_sum_f32(img: &[f32], ny: usize, nx: usize, src: &CompactSource) -> Ve
     out
 }
 
+/// Box sum of `img` for one source (NaN where out-of-bounds).
+pub fn box_sum_f64(img: &[f64], ny: usize, nx: usize, src: &CompactSource) -> Vec<f64> {
+    let n = src.xr.len();
+    let ny_i = ny as i32;
+    let mut out = vec![f64::NAN; n];
+    for (k, &xr) in src.xr.iter().enumerate() {
+        let r = src.row0 + k as i32;
+        if r < 0 || r >= ny_i || !src.row_inb(k, nx) {
+            continue;
+        }
+        let row_off = (r as usize) * nx;
+        let xc = xr.round() as i32;
+        let mut s = 0.0_f64;
+        for dx in -src.half..=src.half {
+            s += img[row_off + (xc + dx) as usize];
+        }
+        out[k] = s;
+    }
+    out
+}
+
+/// Crowding metric on float64 model array.
+pub fn crowding_f64(
+    model: &[f64],
+    ny: usize,
+    nx: usize,
+    srcs: &[CompactSource],
+    s_list: &[Vec<f64>],
+) -> f64 {
+    let per_src: Vec<f64> = srcs
+        .par_iter()
+        .zip(s_list.par_iter())
+        .map(|(src, s_counts)| {
+            let bs = box_sum_f64(model, ny, nx, src);
+            let mut ratios: Vec<f64> = bs
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &b)| {
+                    let own = s_counts[k] * src.box_frac[k];
+                    let v = (b - own) / own.max(1e-3);
+                    if v.is_finite() {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            median_in_place(&mut ratios)
+        })
+        .collect();
+    let m = nan_median(&per_src);
+    if m.is_finite() {
+        m
+    } else {
+        0.0
+    }
+}
+
 /// Crowding metric: median over sources of median((box_sum(M) - own) / max(own, 1e-3)).
-pub fn crowding_f32(model: &[f32], ny: usize, nx: usize, srcs: &[CompactSource], s_list: &[Vec<f64>]) -> f64 {
+pub fn crowding_f32(
+    model: &[f32],
+    ny: usize,
+    nx: usize,
+    srcs: &[CompactSource],
+    s_list: &[Vec<f64>],
+) -> f64 {
     let per_src: Vec<f64> = srcs
         .par_iter()
         .zip(s_list.par_iter())
@@ -468,14 +559,22 @@ pub fn crowding_f32(model: &[f32], ny: usize, nx: usize, srcs: &[CompactSource],
                 .filter_map(|(k, &b)| {
                     let own = s_counts[k] * src.box_frac[k];
                     let v = (b - own) / own.max(1e-3);
-                    if v.is_finite() { Some(v) } else { None }
+                    if v.is_finite() {
+                        Some(v)
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             median_in_place(&mut ratios)
         })
         .collect();
     let m = nan_median(&per_src);
-    if m.is_finite() { m } else { 0.0 }
+    if m.is_finite() {
+        m
+    } else {
+        0.0
+    }
 }
 
 /// Coarse 64x64 sky subtraction + 31-row vertical median filter (`mode="reflect"`).
@@ -535,8 +634,8 @@ pub fn smoothed_excess(d: &[f32], ny: usize, nx: usize) -> Vec<f32> {
             let s01 = sky[y0 * bx + x1];
             let s10 = sky[y1 * bx + x0];
             let s11 = sky[y1 * bx + x1];
-            let sky_val = (1.0 - wy) * ((1.0 - wx) * s00 + wx * s01)
-                + wy * ((1.0 - wx) * s10 + wx * s11);
+            let sky_val =
+                (1.0 - wy) * ((1.0 - wx) * s00 + wx * s01) + wy * ((1.0 - wx) * s10 + wx * s11);
             let dv = d[d_off + c] as f64;
             let diff = dv - sky_val;
             x_row[c] = if diff.is_finite() { diff } else { 0.0 };
@@ -581,6 +680,7 @@ pub fn smoothed_excess(d: &[f32], ny: usize, nx: usize) -> Vec<f32> {
 }
 
 /// Mask zeroth-order streaks into boolean mask `mask` (ny x nx).
+#[allow(clippy::too_many_arguments)]
 pub fn mask_zeroth_all(
     mask: &mut [u8],
     ny: usize,
@@ -667,7 +767,21 @@ pub fn multipass_extract(
     // Pass 0: raw box extraction in parallel
     let mut cv: Vec<(Vec<f64>, Vec<f64>)> = srcs
         .par_iter()
-        .map(|s| box_extract_one(d, e2, ny, nx, s, None, None, None, CONTAM_SIGMA, true, false))
+        .map(|s| {
+            box_extract_one(
+                d,
+                e2,
+                ny,
+                nx,
+                s,
+                None,
+                None,
+                None,
+                CONTAM_SIGMA,
+                true,
+                false,
+            )
+        })
         .collect();
 
     let mut cap = PHOT_CAP;

@@ -20,7 +20,7 @@ pub const JUMP_DET: u32 = 4;
 
 #[inline]
 pub fn is_ref_row(y: usize) -> bool {
-    y < NREF || y >= NPIX - NREF
+    !(NREF..NPIX - NREF).contains(&y)
 }
 
 /// Per-pixel OLS slope over `(nr, ny, nx)` float32 cube with optional `ok` mask (`nr, ny, nx`).
@@ -137,7 +137,7 @@ pub fn jump_slope_f32(
                 for r in 0..nr {
                     let idx = r * plane_sz + row_base + x;
                     vr[r] = v[idx] as f64;
-                    okr[r] = ok.map_or(true, |m| m[idx] != 0);
+                    okr[r] = ok.is_none_or(|m| m[idx] != 0);
                 }
                 for k in 0..nd {
                     d[k] = (vr[k + 1] - vr[k]) / dt[k];
@@ -255,7 +255,15 @@ fn uniform_filter1d_nearest(x: &[f64], size: usize) -> Vec<f64> {
 }
 
 /// In-place reference-pixel correction (`ramp.refpix`).
-pub fn refpix_in_place(v: &mut [f32], nr: usize, ny: usize, nx: usize, y0: usize, t: &[f64], side_window: usize) {
+pub fn refpix_in_place(
+    v: &mut [f32],
+    nr: usize,
+    ny: usize,
+    nx: usize,
+    y0: usize,
+    t: &[f64],
+    side_window: usize,
+) {
     let nchan = nx / CHAN;
     let plane_sz = ny * nx;
     let ref_rows: Vec<usize> = (0..ny).filter(|&y| is_ref_row(y0 + y)).collect();
@@ -281,42 +289,46 @@ pub fn refpix_in_place(v: &mut [f32], nr: usize, ny: usize, nx: usize, y0: usize
                 }
             }
         } else {
-            off.par_chunks_mut(nchan).enumerate().for_each(|(r, off_r)| {
-                let mut buf = Vec::with_capacity(ny * (CHAN / 2));
-                for ch in 0..nchan {
-                    buf.clear();
-                    let c_base = ch * CHAN;
-                    for y in 0..ny {
-                        let base = r * plane_sz + y * nx + c_base;
-                        let mut k = par;
-                        while k < CHAN {
-                            let val = v[base + k] as f64;
-                            if val.is_finite() {
-                                buf.push(val);
+            off.par_chunks_mut(nchan)
+                .enumerate()
+                .for_each(|(r, off_r)| {
+                    let mut buf = Vec::with_capacity(ny * (CHAN / 2));
+                    for ch in 0..nchan {
+                        buf.clear();
+                        let c_base = ch * CHAN;
+                        for y in 0..ny {
+                            let base = r * plane_sz + y * nx + c_base;
+                            let mut k = par;
+                            while k < CHAN {
+                                let val = v[base + k] as f64;
+                                if val.is_finite() {
+                                    buf.push(val);
+                                }
+                                k += 2;
                             }
-                            k += 2;
                         }
+                        off_r[ch] = median_in_place(&mut buf);
                     }
-                    off_r[ch] = median_in_place(&mut buf);
-                }
-            });
+                });
             detrend_in_place(&mut off, nr, nchan, t);
         }
 
-        v.par_chunks_mut(plane_sz).enumerate().for_each(|(r, plane)| {
-            for y in 0..ny {
-                let row = &mut plane[y * nx..(y + 1) * nx];
-                for ch in 0..nchan {
-                    let o = off[r * nchan + ch] as f32;
-                    let c_base = ch * CHAN;
-                    let mut k = par;
-                    while k < CHAN {
-                        row[c_base + k] -= o;
-                        k += 2;
+        v.par_chunks_mut(plane_sz)
+            .enumerate()
+            .for_each(|(r, plane)| {
+                for y in 0..ny {
+                    let row = &mut plane[y * nx..(y + 1) * nx];
+                    for ch in 0..nchan {
+                        let o = off[r * nchan + ch] as f32;
+                        let c_base = ch * CHAN;
+                        let mut k = par;
+                        while k < CHAN {
+                            row[c_base + k] -= o;
+                            k += 2;
+                        }
                     }
                 }
-            }
-        });
+            });
     }
 
     // Side reference columns (left 4 + right 4), smoothed along rows with uniform_filter1d
@@ -379,19 +391,21 @@ pub fn remove_common_mode_in_place(
             }
         });
         detrend_in_place(&mut med, nr, m, t);
-        v.par_chunks_mut(plane_sz).enumerate().for_each(|(r, plane)| {
-            let med_r = &med[r * m..(r + 1) * m];
-            for y in 0..ny {
-                let row = &mut plane[y * nx..(y + 1) * nx];
-                for ch in 0..nchan {
-                    let o = med_r[y * nchan + ch] as f32;
-                    let c0 = ch * CHAN;
-                    for k in 0..CHAN {
-                        row[c0 + k] -= o;
+        v.par_chunks_mut(plane_sz)
+            .enumerate()
+            .for_each(|(r, plane)| {
+                let med_r = &med[r * m..(r + 1) * m];
+                for y in 0..ny {
+                    let row = &mut plane[y * nx..(y + 1) * nx];
+                    for ch in 0..nchan {
+                        let o = med_r[y * nchan + ch] as f32;
+                        let c0 = ch * CHAN;
+                        for k in 0..CHAN {
+                            row[c0 + k] -= o;
+                        }
                     }
                 }
-            }
-        });
+            });
     } else {
         let mut med = vec![0.0_f64; nr * ny];
         med.par_chunks_mut(ny).enumerate().for_each(|(r, med_r)| {
@@ -414,16 +428,18 @@ pub fn remove_common_mode_in_place(
             }
         });
         detrend_in_place(&mut med, nr, ny, t);
-        v.par_chunks_mut(plane_sz).enumerate().for_each(|(r, plane)| {
-            let med_r = &med[r * ny..(r + 1) * ny];
-            for y in 0..ny {
-                let o = med_r[y] as f32;
-                let row = &mut plane[y * nx..(y + 1) * nx];
-                for val in row.iter_mut() {
-                    *val -= o;
+        v.par_chunks_mut(plane_sz)
+            .enumerate()
+            .for_each(|(r, plane)| {
+                let med_r = &med[r * ny..(r + 1) * ny];
+                for y in 0..ny {
+                    let o = med_r[y] as f32;
+                    let row = &mut plane[y * nx..(y + 1) * nx];
+                    for val in row.iter_mut() {
+                        *val -= o;
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -491,24 +507,26 @@ pub fn mask_sources(
     let mut next = vec![0_u8; ny * nx];
     // 4-connected binary dilation `grow` times (matches scipy.ndimage.binary_dilation default)
     for _ in 0..grow {
-        next.par_chunks_mut(nx).enumerate().for_each(|(y, nxt_row)| {
-            for x in 0..nx {
-                let mut hit = cur[y * nx + x] != 0;
-                if !hit && y > 0 && cur[(y - 1) * nx + x] != 0 {
-                    hit = true;
+        next.par_chunks_mut(nx)
+            .enumerate()
+            .for_each(|(y, nxt_row)| {
+                for x in 0..nx {
+                    let mut hit = cur[y * nx + x] != 0;
+                    if !hit && y > 0 && cur[(y - 1) * nx + x] != 0 {
+                        hit = true;
+                    }
+                    if !hit && y + 1 < ny && cur[(y + 1) * nx + x] != 0 {
+                        hit = true;
+                    }
+                    if !hit && x > 0 && cur[y * nx + x - 1] != 0 {
+                        hit = true;
+                    }
+                    if !hit && x + 1 < nx && cur[y * nx + x + 1] != 0 {
+                        hit = true;
+                    }
+                    nxt_row[x] = u8::from(hit);
                 }
-                if !hit && y + 1 < ny && cur[(y + 1) * nx + x] != 0 {
-                    hit = true;
-                }
-                if !hit && x > 0 && cur[y * nx + x - 1] != 0 {
-                    hit = true;
-                }
-                if !hit && x + 1 < nx && cur[y * nx + x + 1] != 0 {
-                    hit = true;
-                }
-                nxt_row[x] = u8::from(hit);
-            }
-        });
+            });
         std::mem::swap(&mut cur, &mut next);
     }
 
@@ -697,10 +715,9 @@ pub fn rate_image(
                 .map(|(&a, &b)| u8::from(a != 0 || b != 0))
                 .collect(),
         )
-    } else if let Some(ref f_arr) = full {
-        Some(mask_sources(f_arr, ny, nx, y0, 3.0, 4, 41))
     } else {
-        None
+        full.as_ref()
+            .map(|f_arr| mask_sources(f_arr, ny, nx, y0, 3.0, 4, 41))
     };
 
     if do_rows {

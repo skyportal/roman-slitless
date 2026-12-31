@@ -164,7 +164,11 @@ pub fn seed_dx(
         let (w0, w1) = windows.map_or(el_rows, |w| w[k]);
         if let Some(mut p) = column_profile(d, ny, nx, xs[k], ys[k], w0, w1, c, lo, hi) {
             for v in &mut p {
-                *v = if v.is_finite() { v.clamp(0.0, 20.0) } else { 0.0 };
+                *v = if v.is_finite() {
+                    v.clamp(0.0, 20.0)
+                } else {
+                    0.0
+                };
             }
             profs.push(p);
             xa.push(xs[k] + x0 as f64 - 2044.5);
@@ -205,6 +209,7 @@ pub fn seed_dx(
 }
 
 /// Linear fit `x = c0 * row + c1` to the centroid of a trace near `xc` (`geometry.trace_line`).
+#[allow(clippy::too_many_arguments)]
 pub fn trace_line(
     d: &[f64],
     ny: usize,
@@ -495,7 +500,13 @@ pub fn isolation(d: &[f64], ny: usize, nx: usize, line: (f64, f64), rows: &[i32]
 }
 
 /// Clipped least-squares plane `v = a + b*(x - 2044.5) + c*(y - 2044.5)` (`geometry._plane`).
-pub fn plane_fit(x: &[f64], y: &[f64], v: &[f64], clip: f64, min_n: usize) -> ([f64; 3], f64, usize) {
+pub fn plane_fit(
+    x: &[f64],
+    y: &[f64],
+    v: &[f64],
+    clip: f64,
+    min_n: usize,
+) -> ([f64; 3], f64, usize) {
     let mut fx = Vec::new();
     let mut fy = Vec::new();
     let mut fv = Vec::new();
@@ -610,7 +621,9 @@ pub fn measure_stars(
             }
             let r0 = ((y as i32) + (w0 as i32)).max(0);
             let r1 = ((y as i32) + (w1 as i32)).min(ny as i32);
-            if ((r1 - r0) as f64) < 0.6 * (w1 - w0) || !(20.0 <= x + dxp && x + dxp < (nx as f64) - 20.0) {
+            if ((r1 - r0) as f64) < 0.6 * (w1 - w0)
+                || !(20.0 <= x + dxp && x + dxp < (nx as f64) - 20.0)
+            {
                 return None;
             }
             let mut crowded = false;

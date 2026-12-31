@@ -33,33 +33,25 @@ import pandas as pd
 
 from .. import _core
 
-PIX = 0.11
-APCOR = 10 ** (0.4 * 0.11)  # box loss for point sources, from 2MASS stars (J +0.12, H +0.10 mag)
-APCOR_HALF = 3  # box half-width (pixels) APCOR was measured with
-PSF_SIGMA_PX = 0.6
-SERSIC_BN = {1: 1.678, 4: 7.669}
-SNR_MIN = 3.5
-EDGE = (1012.0, 1895.0)  # nm; the in-flight sensitivity is steep or absent outside
-LINES = {  # vacuum nm
-    "Ha": 656.46, "NII": 658.52, "SII": 672.4, "Hb": 486.27, "OIII": 500.82, "OIII4959": 496.03, "OII": 372.8,
-    "HeI": 1083.3, "Pab": 1282.2, "Pag": 1094.1, "SIII": 953.3, "SIII9069": 906.9,
-}
-PRIMARY = ["Ha", "OIII", "OII", "Pab", "SIII", "HeI"]
-PHOTZ_TOL = 0.1
-CONT_NM = 61
-FLUX_CGS = 10e-19  # spectra.npz flux x nm -> erg/s/cm^2
-SIGMA_MIN = 0.8  # nm; narrower peaks are single pixels
-SIGMA_MAX = 10.0  # nm
-NSIGMA = 14
-SHIFTS = np.arange(-2.0, 2.01, 0.25)  # nm about the detected peak
-MIN_FIT_POINTS = 20
-NII_RATIO = 2.94  # [NII] 6583/6548
+PIX = _core.LINES_PIX
+APCOR = _core.LINES_APCOR  # box loss for point sources, from 2MASS stars (J +0.12, H +0.10 mag)
+APCOR_HALF = _core.LINES_APCOR_HALF  # box half-width (pixels) APCOR was measured with
+PSF_SIGMA_PX = _core.LINES_PSF_SIGMA_PX
+SERSIC_BN = dict(_core.LINES_SERSIC_BN)
+SNR_MIN = _core.LINES_SNR_MIN
+EDGE = _core.LINES_EDGE  # nm; the in-flight sensitivity is steep or absent outside
+LINES = dict(_core.LINES_WAVELENGTHS)  # vacuum nm
+PRIMARY = list(_core.LINES_PRIMARY)
+PHOTZ_TOL = _core.LINES_PHOTZ_TOL
+CONT_NM = _core.LINES_CONT_NM
+FLUX_CGS = _core.LINES_FLUX_CGS  # spectra.npz flux x nm -> erg/s/cm^2
+SIGMA_MIN = _core.LINES_SIGMA_MIN  # nm; narrower peaks are single pixels
+SIGMA_MAX = _core.LINES_SIGMA_MAX  # nm
+NSIGMA = _core.LINES_NSIGMA
+SHIFTS = np.array(_core.LINES_SHIFTS, dtype=np.float64)  # nm about the detected peak
+MIN_FIT_POINTS = _core.LINES_MIN_FIT_POINTS
+NII_RATIO = _core.LINES_NII_RATIO  # [NII] 6583/6548
 SINGLE = ((1.0, 0, 1.0),)
-# (rest nm, amplitude group, weight within the group); group 0 is the line itself
-COMPLEX = {
-    "Ha": ((656.46, 0, 1.0), (658.52, 1, 1.0), (654.99, 1, 1 / NII_RATIO), (671.83, 2, 1.0), (673.27, 2, 1.0)),
-    "OIII": ((500.82, 0, 1.0), (496.03, 0, 1 / 2.98), (486.27, 1, 1.0)),
-}
 
 
 def running_median(f, width=CONT_NM, min_periods=20):
@@ -175,21 +167,6 @@ def redshifts(lams, snrs, sigma, z_phot, z_lo, z_hi):
             best = (key, h, z, n, ok)
     conf = "multi" if best[3] > 0 else ("photz" if best[4] else "none")
     out.update(best_line=best[1], z_best=best[2], n_match=best[3], z_conf=conf)
-    return out
-
-
-def complex_fluxes(grid, f, e, lam, line, sigma_max, to_cgs) -> dict:
-    """l1_flux, l1_flux_err and l1_sigma from the line's COMPLEX; for Halpha, l1_flux is Halpha+[NII],
-    split into ha_flux and nii_flux. Empty when the window holds too few points."""
-    fit = fit_line(grid, f, e, lam, COMPLEX[line], sigma_max)
-    if fit is None:
-        return {}
-    nii = 1 + 1 / NII_RATIO  # 6548 + 6583 per unit 6583
-    parts = {"l1_flux": [1.0, nii], "ha_flux": [1.0], "nii_flux": [0.0, nii]} if line == "Ha" else {"l1_flux": [1.0]}
-    out = {"l1_sigma": fit_width(fit)}
-    for name, c in parts.items():
-        v, err = marginal(fit, c)
-        out[name], out[f"{name}_err"] = v * to_cgs, err * to_cgs
     return out
 
 

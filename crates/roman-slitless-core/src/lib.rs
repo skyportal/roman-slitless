@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 //! Pure-Rust numerical core for Roman WFI slitless spectroscopy extraction.
 
 pub mod extract;
@@ -55,7 +56,14 @@ mod tests {
         assert!((dec - (-70.25828455002218)).abs() < 1e-10);
         assert!((pa - 148.74821667626702).abs() < 1e-10);
 
-        let (xf, yf) = gdps::sky_to_field(&[13.682412192679974], &[-70.20612895662349], ra, dec, pa, 0.999955064350557);
+        let (xf, yf) = gdps::sky_to_field(
+            &[13.682412192679974],
+            &[-70.20612895662349],
+            ra,
+            dec,
+            pa,
+            0.999955064350557,
+        );
         let (ra2, dec2) = gdps::field_to_sky(&xf, &yf, ra, dec, pa, 0.999955064350557);
         assert!((ra2[0] - 13.682412192679974).abs() < 1e-9);
         assert!((dec2[0] - (-70.20612895662349)).abs() < 1e-9);
@@ -77,7 +85,8 @@ mod tests {
         let e2 = vec![0.05_f32 * 0.05_f32; ny * nx];
         let bright = vec![0.0_f32; ny * nx];
         let sphot = vec![vec![40.0; nrow], vec![60.0; nrow]];
-        let res = field_extract::multipass_extract(&d, &e2, &bright, None, ny, nx, &srcs, &sphot, false);
+        let res =
+            field_extract::multipass_extract(&d, &e2, &bright, None, ny, nx, &srcs, &sphot, false);
         assert!(!res.crowded);
         let c0: Vec<f64> = res.counts[..nrow]
             .iter()
@@ -100,11 +109,11 @@ mod tests {
         }
         // Inject a cosmic ray jump on pixel (1, 2) at read 5
         for r in 5..nr {
-            v[r * ny * nx + 1 * nx + 2] += 500.0;
+            v[r * ny * nx + nx + 2] += 500.0;
         }
         let (rate, nj) = ramp::jump_slope_f32(&v, None, nr, ny, nx, 0, nx, &t, 5.0, Some(1.0));
-        assert_eq!(nj[1 * nx + 2], 1);
-        assert!((rate[1 * nx + 2] - 2.5).abs() < 1e-4);
+        assert_eq!(nj[nx + 2], 1);
+        assert!((rate[nx + 2] - 2.5).abs() < 1e-4);
         assert_eq!(nj[0], 0);
         assert!((rate[0] - 2.5).abs() < 1e-4);
     }

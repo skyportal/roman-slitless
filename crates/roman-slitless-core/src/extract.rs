@@ -33,6 +33,7 @@ fn sample_cross_profile(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_design(
     u: &[f64],
     frac: f64,
@@ -138,7 +139,8 @@ pub fn build_cross_profile(
                 vals[k] = d[off + (xi - 16 + k as i32) as usize] - bg;
             }
             let frac = ((r as f64) - yb) / (yr - yb);
-            let b_idx = ((frac * (nbands as f64)) as isize).clamp(0, (nbands - 1) as isize) as usize;
+            let b_idx =
+                ((frac * (nbands as f64)) as isize).clamp(0, (nbands - 1) as isize) as usize;
             band_rows[b_idx] += 1;
             for g in 0..ng {
                 let v = interp1d_clamped(grid[g], &u_cols, &vals);
@@ -255,7 +257,16 @@ pub fn extract_rows(
             }
             let off = (r as usize) * nx;
             let u: Vec<f64> = (c0..=c1).map(|c| (c as f64) - xc).collect();
-            let a_full = build_design(&u, frac, grid, centres, profiles, host, with_host, with_linear);
+            let a_full = build_design(
+                &u,
+                frac,
+                grid,
+                centres,
+                profiles,
+                host,
+                with_host,
+                with_linear,
+            );
             let nparam = a_full.ncols();
             let min_ok = 12_usize.max(nparam + 4);
 
@@ -383,7 +394,16 @@ pub fn null_fluxes(
         let c0 = (xc.round() as i32) + win_lo;
         let off = (r as usize) * nx;
         let u: Vec<f64> = (0..ncols).map(|k| ((c0 + k as i32) as f64) - xc).collect();
-        let a_full = build_design(&u, frac, grid, centres, profiles, host, with_host, with_linear);
+        let a_full = build_design(
+            &u,
+            frac,
+            grid,
+            centres,
+            profiles,
+            host,
+            with_host,
+            with_linear,
+        );
         let nparam = a_full.ncols();
 
         let ok_idx: Vec<usize> = (0..ncols)

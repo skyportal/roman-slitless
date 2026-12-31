@@ -50,8 +50,8 @@ COLS = ["ra", "dec", "is_extended", "fluxfrac_radius_50", "kron_flux", "kron_flu
 DROP = sum(1 << b for b in (0, 3, 5, 6, 9, 10, 31))
 TIE_SNR = 20.0  # point-like detections used to tie a frame to Gaia
 TIE_RADIUS = (5.0, 300.0)  # arcsec; the wide search runs only when the narrow one fails
-MIN_TIE = 5
-MIN_AFFINE = 20
+MIN_TIE = _core.IMAGING_MIN_TIE
+MIN_AFFINE = _core.IMAGING_MIN_AFFINE
 LINK = (0.3, 1.0)  # arcsec; least and greatest grouping radius
 MIN_DET = 2
 MIN_FRAC = 0.5
@@ -116,9 +116,10 @@ def read_catalog(obs_id: str) -> pd.DataFrame | None:
 
 def tangent(ra, dec, ra0: float, dec0: float):
     """Gnomonic projection about (ra0, dec0), arcsec."""
+    ra_a, dec_a = np.broadcast_arrays(np.atleast_1d(np.asarray(ra, float)), np.atleast_1d(np.asarray(dec, float)))
     return _core.imaging_tangent(
-        np.ascontiguousarray(np.atleast_1d(np.asarray(ra, float)), dtype=np.float64),
-        np.ascontiguousarray(np.atleast_1d(np.asarray(dec, float)), dtype=np.float64),
+        np.ascontiguousarray(ra_a, dtype=np.float64),
+        np.ascontiguousarray(dec_a, dtype=np.float64),
         float(ra0),
         float(dec0),
     )
@@ -126,9 +127,10 @@ def tangent(ra, dec, ra0: float, dec0: float):
 
 def untangent(x, y, ra0: float, dec0: float):
     """Inverse of tangent: (ra, dec) in degrees from arcsec offsets."""
+    x_a, y_a = np.broadcast_arrays(np.atleast_1d(np.asarray(x, float)), np.atleast_1d(np.asarray(y, float)))
     return _core.imaging_untangent(
-        np.ascontiguousarray(np.atleast_1d(np.asarray(x, float)), dtype=np.float64),
-        np.ascontiguousarray(np.atleast_1d(np.asarray(y, float)), dtype=np.float64),
+        np.ascontiguousarray(x_a, dtype=np.float64),
+        np.ascontiguousarray(y_a, dtype=np.float64),
         float(ra0),
         float(dec0),
     )

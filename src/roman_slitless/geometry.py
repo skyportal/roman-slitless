@@ -16,35 +16,7 @@ from . import _core
 from .calib import ELEMENTS, Element
 from .cutout import Cutout
 
-BAND = 25  # rows per centroid band when tracing a star
-
-
-def _column_profile(d: np.ndarray, x: float, y: float, el: Element, centre: float = 0.0, window=None,
-                    search=None):
-    """Trace-window signal versus x offset from x + centre for one star, in units of its own scatter.
-
-    `window` (rows about y) and `search` (x offsets) default to the element's; NaN off the cutout.
-    """
-    lo, hi = search or el.dx_search
-    w0, w1 = window if window is not None else el.rows
-    if not np.isfinite(w0 + w1 + centre):
-        return None
-    ny, nx = d.shape
-    r0, r1 = max(int(y) + int(w0), 0), min(int(y) + int(w1), ny)
-    if r1 - r0 < 0.5 * (w1 - w0):
-        return None
-    cols = np.arange(int(round(x + centre)) + lo, int(round(x + centre)) + hi + 1)
-    inside = (cols >= 0) & (cols < nx)
-    if inside.sum() < 0.5 * len(cols):
-        return None
-    s = d[r0:r1, cols[inside]]
-    # A median over rows keeps a trace (most of the window) and drops compact zeroth orders and spikes.
-    p = np.full(len(cols), np.nan)
-    p[inside] = np.nanmedian(s - np.nanmedian(s, axis=1, keepdims=True), axis=0)
-    mad = 1.4826 * np.nanmedian(np.abs(p - np.nanmedian(p)))
-    if not (np.isfinite(mad) and mad > 0):
-        return None
-    return (p - np.nanmedian(p)) / mad
+BAND = _core.GEOM_BAND  # rows per centroid band when tracing a star
 
 
 SLOPES = np.arange(-0.03, 0.0301, 0.001)

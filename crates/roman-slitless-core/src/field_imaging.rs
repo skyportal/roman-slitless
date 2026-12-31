@@ -212,14 +212,13 @@ pub fn gaia_tie(
         .collect();
     let mrx = median_in_place(&mut rx.clone());
     let mry = median_in_place(&mut ry.clone());
-    let mut dists: Vec<f64> = (0..nok)
-        .map(|i| (rx[i] - mrx).hypot(ry[i] - mry))
-        .collect();
+    let mut dists: Vec<f64> = (0..nok).map(|i| (rx[i] - mrx).hypot(ry[i] - mry)).collect();
     let rms = 1.4826 * median_in_place(&mut dists);
     Some((a, t, nok, rms))
 }
 
 /// Greedy highest-S/N clustering (`imaging.group`).
+/// Rejects non-finite positions (matching `scipy.spatial.cKDTree`).
 pub fn group_detections(
     x: &[f64],
     y: &[f64],
@@ -227,8 +226,14 @@ pub fn group_detections(
     r50: &[f64],
     link_lo: f64,
     link_hi: f64,
-) -> Vec<i64> {
+) -> Result<Vec<i64>, String> {
     let n = x.len();
+    if y.len() != n || snr.len() != n || r50.len() != n {
+        return Err("x, y, snr, and r50 must have the same length".to_string());
+    }
+    if !x.iter().all(|v| v.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+        return Err("group positions must be finite (no NaN or Inf)".to_string());
+    }
     let tree = KdTree2D::build(x, y);
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| snr[b].total_cmp(&snr[a]));
@@ -241,7 +246,12 @@ pub fn group_detections(
         if label[i] >= 0 {
             continue;
         }
-        let r = if r50[i].is_finite() { 0.5 * r50[i] } else { 0.0 }.clamp(link_lo, link_hi);
+        let r = if r50[i].is_finite() {
+            0.5 * r50[i]
+        } else {
+            0.0
+        }
+        .clamp(link_lo, link_hi);
         nb.clear();
         tree.query_ball_into(x[i], y[i], r, &mut nb);
         for &j in &nb {
@@ -251,24 +261,42 @@ pub fn group_detections(
         }
         k += 1;
     }
-    label
+    Ok(label)
 }
 
 /// Mutual nearest neighbours closer than `radius` arcsec (`imaging.match`).
+/// Rejects non-finite positions (matching `scipy.spatial.cKDTree`).
 pub fn match_mutual(
     ra1: &[f64],
     dec1: &[f64],
     ra2: &[f64],
     dec2: &[f64],
     radius: f64,
-) -> (Vec<i64>, Vec<i64>) {
+) -> Result<(Vec<i64>, Vec<i64>), String> {
+    if ra1.len() != dec1.len() || ra2.len() != dec2.len() {
+        return Err("ra and dec arrays must have matching lengths".to_string());
+    }
     if ra1.is_empty() || ra2.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if !ra1.iter().all(|v| v.is_finite())
+        || !dec1.iter().all(|v| v.is_finite())
+        || !ra2.iter().all(|v| v.is_finite())
+        || !dec2.iter().all(|v| v.is_finite())
+    {
+        return Err("match positions must be finite (no NaN or Inf)".to_string());
     }
     let ra0 = median_in_place(&mut ra1.to_vec());
     let dec0 = median_in_place(&mut dec1.to_vec());
     let (x1, y1) = tangent(ra1, dec1, ra0, dec0);
     let (x2, y2) = tangent(ra2, dec2, ra0, dec0);
+    if !x1.iter().all(|v| v.is_finite())
+        || !y1.iter().all(|v| v.is_finite())
+        || !x2.iter().all(|v| v.is_finite())
+        || !y2.iter().all(|v| v.is_finite())
+    {
+        return Err("projected tangent positions must be finite".to_string());
+    }
     let tree2 = KdTree2D::build(&x2, &y2);
     let tree1 = KdTree2D::build(&x1, &y1);
 
@@ -291,7 +319,7 @@ pub fn match_mutual(
         idx1.push(i);
         idx2.push(j);
     }
-    (idx1, idx2)
+    Ok((idx1, idx2))
 }
 
 /// Mark sources within `k * shape_r` of a brighter non-fragment source (`imaging.fragments`).

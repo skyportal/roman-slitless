@@ -19,10 +19,10 @@ from .. import _core, gdps
 
 GRID = np.arange(1000.0, 1930.0 + 0.5, 1.0)  # nm
 ROW_SHIFT = 0.55
-TO_CGS = 100.0 * 1e19  # W m^-2 nm^-1 -> 1e-19 erg s^-1 cm^-2 A^-1
-MIN_SENS = 0.05  # of the detector's peak sensitivity
-MAX_GAP = 1.5  # nm; grid points farther than this from a good row stay empty
-MIN_POINTS = 50
+TO_CGS = _core.COMBINE_TO_CGS  # W m^-2 nm^-1 -> 1e-19 erg s^-1 cm^-2 A^-1
+MIN_SENS = _core.COMBINE_MIN_SENS  # of the detector's peak sensitivity
+MAX_GAP = _core.COMBINE_MAX_GAP  # nm; grid points farther than this from a good row stay empty
+MIN_POINTS = _core.COMBINE_MIN_POINTS
 
 log = logging.getLogger(__name__)
 

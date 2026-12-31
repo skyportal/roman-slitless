@@ -45,10 +45,14 @@ TRACE_OFFSET = {"PRISM": ((-38.05, 22.385, 5.984, 13.292, -17.632, 5.204),
 MODEL_WAVELENGTHS = ("GRISM",)
 
 # um; a grism zeroth order is a compact spot at this end of the model's 35-row streak (14 frames of 1088 and 1033).
-ZEROTH_UM = 1.9177
+ZEROTH_UM = _core.GDPS_ZEROTH_UM
 
 # SIAF WFI_CEN, in-flight 2026-10-13: V2Ref, V3Ref ["], V3IdlYAngle [deg].
-WFI_CEN = dict(v2_ref=1686.548, v3_ref=-1014.664, v3_idl_y_angle=-60.14113)
+WFI_CEN = dict(
+    v2_ref=_core.GDPS_WFI_CEN_V2_REF,
+    v3_ref=_core.GDPS_WFI_CEN_V3_REF,
+    v3_idl_y_angle=_core.GDPS_WFI_CEN_V3_IDL_Y_ANGLE,
+)
 
 
 def _unit(lon_deg, lat_deg):
@@ -84,16 +88,22 @@ def _field_axes(ra0: float, dec0: float, pa0: float):
 
 def sky_to_field(ra, dec, ra0: float, dec0: float, pa0: float, k: float):
     """Field-frame (FPA) position in deg: gnomonic about WFI_CEN, +y along +Y_idl, times 1/k."""
-    ra_a = np.ascontiguousarray(np.atleast_1d(np.asarray(ra, float)), dtype=np.float64)
-    dec_a = np.ascontiguousarray(np.atleast_1d(np.asarray(dec, float)), dtype=np.float64)
-    return _core.gdps_sky_to_field(ra_a, dec_a, float(ra0), float(dec0), float(pa0), float(k))
+    ra_a, dec_a = np.broadcast_arrays(np.atleast_1d(np.asarray(ra, float)), np.atleast_1d(np.asarray(dec, float)))
+    return _core.gdps_sky_to_field(
+        np.ascontiguousarray(ra_a, dtype=np.float64),
+        np.ascontiguousarray(dec_a, dtype=np.float64),
+        float(ra0), float(dec0), float(pa0), float(k),
+    )
 
 
 def field_to_sky(xf, yf, ra0: float, dec0: float, pa0: float, k: float):
     """RA, Dec (deg) of field-frame positions: the inverse of `sky_to_field`."""
-    xf_a = np.ascontiguousarray(np.atleast_1d(np.asarray(xf, float)), dtype=np.float64)
-    yf_a = np.ascontiguousarray(np.atleast_1d(np.asarray(yf, float)), dtype=np.float64)
-    return _core.gdps_field_to_sky(xf_a, yf_a, float(ra0), float(dec0), float(pa0), float(k))
+    xf_a, yf_a = np.broadcast_arrays(np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float)))
+    return _core.gdps_field_to_sky(
+        np.ascontiguousarray(xf_a, dtype=np.float64),
+        np.ascontiguousarray(yf_a, dtype=np.float64),
+        float(ra0), float(dec0), float(pa0), float(k),
+    )
 
 
 @dataclass(frozen=True)
@@ -190,11 +200,14 @@ class OpticalModel:
 
     def trace(self, xf, yf, sca: int, wl_um, order: str = "1"):
         """Detector (x, y), 1-based, of sources at FPA (xf, yf) at wavelengths wl_um: arrays (n_source, n_wl)."""
-        xf0 = np.ascontiguousarray(np.atleast_1d(np.asarray(xf, float)), dtype=np.float64)
-        yf0 = np.ascontiguousarray(np.atleast_1d(np.asarray(yf, float)), dtype=np.float64)
+        xf0, yf0 = np.broadcast_arrays(np.atleast_1d(np.asarray(xf, float)), np.atleast_1d(np.asarray(yf, float)))
         wl = np.ascontiguousarray(np.atleast_1d(np.asarray(wl_um, float)), dtype=np.float64)
         off = None if self.offset is None else (list(self.offset[0]), list(self.offset[1]))
-        return self._rust.trace(xf0, yf0, int(sca), wl, str(order), off)
+        return self._rust.trace(
+            np.ascontiguousarray(xf0, dtype=np.float64),
+            np.ascontiguousarray(yf0, dtype=np.float64),
+            int(sca), wl, str(order), off,
+        )
 
     def _disperse(self, xf, yf, sca: int, wl_um, order: str):
         c = self.orders[order]
@@ -213,9 +226,12 @@ class OpticalModel:
         Newton's method on the forward map. It leaves out the source's own trip to the detector and back (about
         0.01 px), whose distortion stops 1000 px off the chip: a zeroth order lies about 1500 rows below its source.
         """
-        xs_a = np.ascontiguousarray(np.atleast_1d(np.asarray(xs, float)), dtype=np.float64)
-        ys_a = np.ascontiguousarray(np.atleast_1d(np.asarray(ys, float)), dtype=np.float64)
-        return self._rust.zeroth_source(xs_a, ys_a, int(sca))
+        xs_a, ys_a = np.broadcast_arrays(np.atleast_1d(np.asarray(xs, float)), np.atleast_1d(np.asarray(ys, float)))
+        return self._rust.zeroth_source(
+            np.ascontiguousarray(xs_a, dtype=np.float64),
+            np.ascontiguousarray(ys_a, dtype=np.float64),
+            int(sca),
+        )
 
 
 @lru_cache(maxsize=2)

@@ -147,7 +147,11 @@ pub fn interp1d_clamped(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
 pub fn interp1d_extend(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     let n = xp.len();
     if n < 2 || x.is_nan() {
-        return if n == 1 && x.is_finite() { fp[0] } else { f64::NAN };
+        return if n == 1 && x.is_finite() {
+            fp[0]
+        } else {
+            f64::NAN
+        };
     }
     if x < xp[0] {
         let slope = (fp[1] - fp[0]) / (xp[1] - xp[0]);
@@ -183,7 +187,8 @@ pub fn pinv(a: &DMatrix<f64>) -> DMatrix<f64> {
     let svd = a.clone().svd(true, true);
     let max_s = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
     let tol = 1e-15 * max_s;
-    svd.pseudo_inverse(tol).unwrap_or_else(|_| DMatrix::zeros(a.ncols(), a.nrows()))
+    svd.pseudo_inverse(tol)
+        .unwrap_or_else(|_| DMatrix::zeros(a.ncols(), a.nrows()))
 }
 
 /// Weighted least squares matching `extract._wls`:

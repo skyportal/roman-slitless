@@ -11,6 +11,8 @@ use crate::stats::{median_in_place, pinv, rolling_median};
 pub const PIX: f64 = 0.11;
 pub const APCOR_HALF: i32 = 3;
 pub const PSF_SIGMA_PX: f64 = 0.6;
+pub const SERSIC_BN_1: f64 = 1.678;
+pub const SERSIC_BN_4: f64 = 7.669;
 pub const SNR_MIN: f64 = 3.5;
 pub const EDGE_LO: f64 = 1012.0;
 pub const EDGE_HI: f64 = 1895.0;
@@ -24,8 +26,8 @@ pub const MIN_FIT_POINTS: usize = 20;
 pub const NII_RATIO: f64 = 2.94;
 
 pub const SHIFTS: [f64; 17] = [
-    -2.0, -1.75, -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5,
-    1.75, 2.0,
+    -2.0, -1.75, -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75,
+    2.0,
 ];
 
 pub const LINES: [(&str, f64); 12] = [
@@ -55,11 +57,8 @@ pub const HA_COMPLEX: [CompSpec; 5] = [
     (671.83, 2, 1.0),
     (673.27, 2, 1.0),
 ];
-pub const OIII_COMPLEX: [CompSpec; 3] = [
-    (500.82, 0, 1.0),
-    (496.03, 0, 1.0 / 2.98),
-    (486.27, 1, 1.0),
-];
+pub const OIII_COMPLEX: [CompSpec; 3] =
+    [(500.82, 0, 1.0), (496.03, 0, 1.0 / 2.98), (486.27, 1, 1.0)];
 
 #[inline]
 pub fn apcor() -> f64 {
@@ -133,8 +132,8 @@ pub fn matched_filter(f: &[f64], e: &[f64], sigma: f64) -> (Vec<f64>, Vec<f64>, 
 }
 
 pub struct LineFit {
-    pub p: Vec<Vec<f64>>,       // n_grid x n_param
-    pub cov: Vec<Vec<f64>>,     // n_grid x (n_param * n_param) row-major
+    pub p: Vec<Vec<f64>>,   // n_grid x n_param
+    pub cov: Vec<Vec<f64>>, // n_grid x (n_param * n_param) row-major
     pub n_param: usize,
     pub wt: Vec<f64>,
     pub sig: Vec<f64>,
@@ -272,7 +271,10 @@ pub fn fit_line(
     }
 
     let cmin = chi2_all.iter().copied().fold(f64::INFINITY, f64::min);
-    let mut wt: Vec<f64> = chi2_all.iter().map(|&c| (-0.5 * (c - cmin)).exp()).collect();
+    let mut wt: Vec<f64> = chi2_all
+        .iter()
+        .map(|&c| (-0.5 * (c - cmin)).exp())
+        .collect();
     let wsum: f64 = wt.iter().sum();
     for w in &mut wt {
         *w /= wsum;
@@ -320,9 +322,11 @@ pub fn fit_width(fit: &LineFit) -> f64 {
     s.exp()
 }
 
+type BoxFractionCache = OnceLock<Mutex<HashMap<(i32, i32, i32), f64>>>;
+
 /// Share of a circular Sersic-n galaxy's light in a 2*half+1 pixel box (cached).
 pub fn box_fraction(n: i32, re_q: i32, half: i32) -> f64 {
-    static CACHE: OnceLock<Mutex<HashMap<(i32, i32, i32), f64>>> = OnceLock::new();
+    static CACHE: BoxFractionCache = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&val) = map.lock().unwrap().get(&(n, re_q, half)) {
         return val;
@@ -387,7 +391,7 @@ pub fn box_fraction(n: i32, re_q: i32, half: i32) -> f64 {
 
 pub fn aperture_correction(shape_r: f64, is_dev: bool, half: i32) -> f64 {
     let r = if shape_r.is_finite() { shape_r } else { 0.0 };
-    let re_q = ((4.0 * r / PIX).round() as i32).min(80).max(0);
+    let re_q = ((4.0 * r / PIX).round() as i32).clamp(0, 80);
     let n = if is_dev { 4 } else { 1 };
     apcor() * box_fraction(1, 0, APCOR_HALF) / box_fraction(n, re_q, half)
 }
@@ -460,7 +464,11 @@ pub fn find_lines(grid: &[f64], f: &[f64], e: &[f64], sigma: f64) -> (Vec<Peak>,
     let mut peaks = Vec::new();
     let dgrid = grid[1] - grid[0];
     for i in 0..n {
-        let si = if snr[i].is_finite() { snr[i] } else { f64::NEG_INFINITY };
+        let si = if snr[i].is_finite() {
+            snr[i]
+        } else {
+            f64::NEG_INFINITY
+        };
         if si <= SNR_MIN {
             continue;
         }
@@ -471,7 +479,11 @@ pub fn find_lines(grid: &[f64], f: &[f64], e: &[f64], sigma: f64) -> (Vec<Peak>,
         let hi = (i + sep + 1).min(n);
         let mut local_max = f64::NEG_INFINITY;
         for &sv in &snr[lo..hi] {
-            let v = if sv.is_finite() { sv } else { f64::NEG_INFINITY };
+            let v = if sv.is_finite() {
+                sv
+            } else {
+                f64::NEG_INFINITY
+            };
             if v > local_max {
                 local_max = v;
             }
@@ -528,7 +540,8 @@ pub fn redshifts(
     let tol = 4.0_f64.max(2.0 * sigma);
 
     let mut z_by_primary = [f64::NAN; 6];
-    let mut best: Option<((bool, bool, usize, f64), &'static str, f64, usize, bool)> = None;
+    type BestHypothesis = ((bool, bool, usize, f64), &'static str, f64, usize, bool);
+    let mut best: Option<BestHypothesis> = None;
 
     for (pi, &h) in PRIMARY.iter().enumerate() {
         let rest_h = LINES.iter().find(|&&(name, _)| name == h).unwrap().1;
@@ -569,7 +582,8 @@ pub fn redshifts(
         }
     }
 
-    let (_, best_line, z_best, n_match, ok) = best.unwrap_or(((false, false, 0, f64::NEG_INFINITY), "", f64::NAN, 0, false));
+    let (_, best_line, z_best, n_match, ok) =
+        best.unwrap_or(((false, false, 0, f64::NEG_INFINITY), "", f64::NAN, 0, false));
     let z_conf = if n_match > 0 {
         "multi"
     } else if ok {
@@ -654,7 +668,10 @@ pub fn find_all_spectra(
         .into_par_iter()
         .map(|i| {
             let off = i * ng;
-            let f: Vec<f64> = flux[off..off + ng].iter().map(|&v| sign * (v as f64)).collect();
+            let f: Vec<f64> = flux[off..off + ng]
+                .iter()
+                .map(|&v| sign * (v as f64))
+                .collect();
             let e: Vec<f64> = err[off..off + ng].iter().map(|&v| v as f64).collect();
             let nx_row = &nexp[off..off + ng];
             let z_row = &zeroth[off..off + ng];

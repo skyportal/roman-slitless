@@ -71,21 +71,26 @@ LAM = np.linspace(0.96, 1.97, 203)  # um, where GDPS traces are evaluated
 LAM_BLUE, LAM_RED = 1.0000, 1.9177  # um, span of the zeroth-order model
 ZMAG_MASK = 23.5  # z (AB) of sources whose zeroth orders are masked
 BAND_NM = {"mag_z": 920.0, "mag_w1": 3400.0, **{f"mag_{b.lower()}": v for b, v in PIVOT.items()}}
-ZEROTH_PAD = (2, 8)  # x, y margins (px) about a predicted zeroth-order streak, grown for sources brighter than z = 20
-PHOT_CAP = 4.0
-CROWDED_OVERLAP = 30.0  # median neighbour-over-own model light in a box beyond which a frame is crowded
+ZEROTH_PAD = _core.FIELD_ZEROTH_PAD  # x, y margins (px) about a predicted zeroth-order streak
+PHOT_CAP = _core.FIELD_PHOT_CAP
+CROWDED_OVERLAP = _core.FIELD_CROWDED_OVERLAP  # median neighbour-over-own model light beyond which a frame is crowded
 # PHOT_CAP, CONTAM_SIGMA and NPASS on crowded frames, whose bright cut ignores the neighbours' models
-CROWDED = dict(phot_cap=1.0, contam_sigma=10.0, npass=5, net_bright=False)
-BRIGHT_T = 0.04  # DN/s per pixel, about 3.5 sigma of a 31-row median
-SIDE_TOL = 0.02  # a side-band disagreement worth less than this share of the source's counts in the box is harmless
-OWN_WING = 0.05  # of a source's own profile peak: fainter light may be its own wings, which the profile underestimates
-SIDE_SIGMA = 5.0
-CONTAM_SIGMA = 2.0
-MIN_PROFILE = 0.75  # least profile fraction of good box pixels for a row
+CROWDED = dict(
+    phot_cap=_core.FIELD_CROWDED_PHOT_CAP,
+    contam_sigma=_core.FIELD_CROWDED_CONTAM_SIGMA,
+    npass=_core.FIELD_CROWDED_NPASS,
+    net_bright=False,
+)
+BRIGHT_T = _core.FIELD_BRIGHT_T  # DN/s per pixel, about 3.5 sigma of a 31-row median
+SIDE_TOL = _core.FIELD_SIDE_TOL  # side-band disagreement worth less than this share of source counts is harmless
+OWN_WING = _core.FIELD_OWN_WING  # of a source's own profile peak: fainter light may be its own wings
+SIDE_SIGMA = _core.FIELD_SIDE_SIGMA
+CONTAM_SIGMA = _core.FIELD_CONTAM_SIGMA
+MIN_PROFILE = _core.FIELD_MIN_PROFILE  # least profile fraction of good box pixels for a row
 PIX = 0.11  # arcsec
-NPASS = 3
-SMOOTH_ROWS = 41
-SIDE = (3, 11)  # side bands from w + SIDE[0] to w + SIDE[1] px
+NPASS = _core.FIELD_NPASS
+SMOOTH_ROWS = _core.FIELD_SMOOTH_ROWS
+SIDE = _core.FIELD_SIDE  # side bands from w + SIDE[0] to w + SIDE[1] px
 MIN_ROWS = 30
 MIN_STARS = 10  # Gaia traces on the x plane needed to trust the pointing, a frame's own or its exposure's
 EDGE_STARS = 8  # stars on an edge plane used to shift the rows
@@ -282,23 +287,6 @@ def paint(img, s: Source, S, sign=1.0):
     img[rr[mok], s.mcols[mok]] += v[mok]
 
 
-def mask_zeroth(mask, zx, zy, sigma, nx, ny, mag):
-    """Mark a zeroth-order streak, padded by ZEROTH_PAD (more for bright sources), in a boolean mask."""
-    grow = max(0.0, 20.0 - mag)
-    pad_x, pad_y = ZEROTH_PAD[0] + int(2 * grow), ZEROTH_PAD[1] + int(3 * grow)
-    y0, y1 = int(np.floor(zy.min())) - pad_y, int(np.ceil(zy.max())) + pad_y
-    rows = np.arange(max(y0, 0), min(y1, ny - 1) + 1)
-    if len(rows) == 0:
-        return
-    o = np.argsort(zy)
-    xr = np.interp(rows, zy[o], zx[o])
-    h = int(np.ceil(2.5 * sigma)) + pad_x
-    cols = np.rint(xr).astype(int)[:, None] + np.arange(-h, h + 1)[None, :]
-    ok = (cols >= 0) & (cols < nx)
-    rr = np.broadcast_to(rows[:, None], cols.shape)
-    mask[rr[ok], cols[ok]] = True
-
-
 def smooth_counts(c, box_frac):
     """Total counts per row (box counts over box fraction): running median, gaps filled, >= 0."""
     return _core.field_smooth_counts(
@@ -371,27 +359,32 @@ def model_counts(c, box_frac, phot, cap: float = PHOT_CAP):
 
     Photometry alone where the extraction is mostly empty (saturated stars).
     """
-    if np.isfinite(c).mean() < 0.3:
-        return phot
-    return np.minimum(smooth_counts(c, box_frac), cap * phot + 1e-3)
+    return _core.field_model_counts(
+        np.ascontiguousarray(c, dtype=np.float64),
+        np.ascontiguousarray(box_frac, dtype=np.float64),
+        np.ascontiguousarray(phot, dtype=np.float64),
+        float(cap),
+    )
 
 
 def crowding(M, srcs: dict, S: dict) -> float:
     """Median over sources of the neighbours' model light in a source's box over its own."""
-    r = []
-    for i, s in srcs.items():
-        own = S[i] * s.box_frac
-        with np.errstate(invalid="ignore"):
-            r.append(np.nanmedian((box_sum(M, s) - own) / np.maximum(own, 1e-3)))
-    r = np.asarray(r, float)
-    return float(np.nanmedian(r)) if np.isfinite(r).any() else 0.0
-
-
-def box_sum(img, s: Source):
-    out = np.full(len(s.rows), np.nan)
-    if s.inb.any():
-        out[s.inb] = img[s.rows[s.inb][:, None], s.cols[s.inb]].sum(1)
-    return out
+    if not srcs:
+        return 0.0
+    keys = list(srcs)
+    row0s = [int(srcs[i].rows[0]) for i in keys]
+    xrs = [srcs[i].xr for i in keys]
+    halves = [srcs[i].w for i in keys]
+    sigmas = [srcs[i].sigma for i in keys]
+    box_fracs = [srcs[i].box_frac for i in keys]
+    s_list = [np.ascontiguousarray(S[i], dtype=np.float64) for i in keys]
+    if M.dtype == np.float32:
+        return _core.field_crowding_f32(
+            np.ascontiguousarray(M, dtype=np.float32), row0s, xrs, halves, sigmas, box_fracs, s_list
+        )
+    return _core.field_crowding_f64(
+        np.ascontiguousarray(M, dtype=np.float64), row0s, xrs, halves, sigmas, box_fracs, s_list
+    )
 
 
 def _empty(obs: str, detector: str, refused: str, summary=None, stars=None, own: int = 0) -> dict:

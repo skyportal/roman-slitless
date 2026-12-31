@@ -34,7 +34,7 @@ impl KdTree2D {
             return NONE;
         }
         let mid = pts.len() / 2;
-        if depth % 2 == 0 {
+        if (depth & 1) == 0 {
             pts.select_nth_unstable_by(mid, |a, b| a.0.total_cmp(&b.0));
         } else {
             pts.select_nth_unstable_by(mid, |a, b| a.1.total_cmp(&b.1));
@@ -64,6 +64,7 @@ impl KdTree2D {
         self.ball_rec(self.root, qx, qy, radius, r2, 0, out);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ball_rec(
         &self,
         nid: u32,
@@ -83,7 +84,7 @@ impl KdTree2D {
         if dx * dx + dy * dy <= r2 {
             out.push(node.idx);
         }
-        let diff = if depth % 2 == 0 { dx } else { dy };
+        let diff = if (depth & 1) == 0 { dx } else { dy };
         let (first, second) = if diff <= 0.0 {
             (node.left, node.right)
         } else {
@@ -131,7 +132,7 @@ impl KdTree2D {
             *best_d2 = d2;
             *best_idx = Some(node.idx);
         }
-        let diff = if depth % 2 == 0 { dx } else { dy };
+        let diff = if (depth & 1) == 0 { dx } else { dy };
         let (first, second) = if diff <= 0.0 {
             (node.left, node.right)
         } else {

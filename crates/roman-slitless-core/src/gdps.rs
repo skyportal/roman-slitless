@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rayon::prelude::*;
-use serde::Deserialize;
+use yaml_rust2::{Yaml, YamlLoader};
 
 /// SIAF WFI_CEN, in-flight 2026-10-13: V2Ref ["], V3Ref ["], V3IdlYAngle [deg].
 pub const WFI_CEN_V2_REF: f64 = 1686.548;
@@ -47,7 +47,10 @@ fn lonlat(u: [f64; 3]) -> (f64, f64) {
     let x = u[0] / n;
     let y = u[1] / n;
     let z = (u[2] / n).clamp(-1.0, 1.0);
-    (y.atan2(x).to_degrees().rem_euclid(360.0), z.asin().to_degrees())
+    (
+        y.atan2(x).to_degrees().rem_euclid(360.0),
+        z.asin().to_degrees(),
+    )
 }
 
 #[inline]
@@ -220,42 +223,53 @@ pub struct OpticalModel {
     pub offset: Option<([f64; 6], [f64; 6])>,
 }
 
-#[derive(Deserialize)]
-struct YamlRoot {
-    roman: YamlRoman,
+fn yaml_f64(v: &Yaml, ctx: &str) -> Result<f64, String> {
+    match v {
+        Yaml::Real(s) => s
+            .parse::<f64>()
+            .map_err(|e| format!("{ctx}: invalid float '{s}': {e}")),
+        Yaml::Integer(i) => Ok(*i as f64),
+        _ => Err(format!("{ctx}: expected number")),
+    }
 }
 
-#[derive(Deserialize)]
-struct YamlRoman {
-    detector_model: YamlDetectorModel,
-    optical_model: YamlOpticalModel,
+fn yaml_i32_key(v: &Yaml, ctx: &str) -> Result<i32, String> {
+    match v {
+        Yaml::Integer(i) => Ok(*i as i32),
+        Yaml::String(s) => s
+            .parse::<i32>()
+            .map_err(|e| format!("{ctx}: invalid int key '{s}': {e}")),
+        _ => Err(format!("{ctx}: expected integer key")),
+    }
 }
 
-#[derive(Deserialize)]
-struct YamlDetectorModel {
-    crpix1: f64,
-    crpix2: f64,
-    naxis1: f64,
-    naxis2: f64,
-    plate_scale: f64,
-    pixel_scale: f64,
-    xy_centers: HashMap<i32, Vec<f64>>,
-    chip_distortion: Option<HashMap<i32, YamlChipDistortion>>,
+fn yaml_str_key(v: &Yaml, ctx: &str) -> Result<String, String> {
+    match v {
+        Yaml::String(s) => Ok(s.clone()),
+        Yaml::Integer(i) => Ok(i.to_string()),
+        _ => Err(format!("{ctx}: expected string/int key")),
+    }
 }
 
-#[derive(Deserialize)]
-struct YamlChipDistortion {
-    xdist_ij_coeff: Vec<Vec<f64>>,
-    ydist_ij_coeff: Vec<Vec<f64>>,
-    xdist_inv_ij_coeff: Vec<Vec<f64>>,
-    ydist_inv_ij_coeff: Vec<Vec<f64>>,
+fn yaml_vec_f64(v: &Yaml, ctx: &str) -> Result<Vec<f64>, String> {
+    let arr = v
+        .as_vec()
+        .ok_or_else(|| format!("{ctx}: expected sequence"))?;
+    arr.iter().map(|x| yaml_f64(x, ctx)).collect()
 }
 
-#[derive(Deserialize)]
-struct YamlOpticalModel {
-    wl_reference: f64,
-    wl_transform: String,
-    orders: HashMap<String, serde_yaml::Value>,
+fn yaml_mat_f64(v: &Yaml, ctx: &str) -> Result<Vec<Vec<f64>>, String> {
+    let arr = v
+        .as_vec()
+        .ok_or_else(|| format!("{ctx}: expected 2D sequence"))?;
+    arr.iter().map(|row| yaml_vec_f64(row, ctx)).collect()
+}
+
+fn yaml_tensor_f64(v: &Yaml, ctx: &str) -> Result<Vec<Vec<Vec<f64>>>, String> {
+    let arr = v
+        .as_vec()
+        .ok_or_else(|| format!("{ctx}: expected 3D sequence"))?;
+    arr.iter().map(|mat| yaml_mat_f64(mat, ctx)).collect()
 }
 
 impl OpticalModel {
@@ -265,73 +279,93 @@ impl OpticalModel {
     }
 
     pub fn from_yaml_str(text: &str) -> Result<Self, String> {
-        let root: YamlRoot = serde_yaml::from_str(text).map_err(|e| format!("yaml parse: {e}"))?;
-        let dm = root.roman.detector_model;
-        let om = root.roman.optical_model;
+        let docs = YamlLoader::load_from_str(text).map_err(|e| format!("yaml parse: {e}"))?;
+        let doc = docs
+            .first()
+            .ok_or_else(|| "empty yaml document".to_string())?;
+        let roman = &doc["roman"];
+        let dm = &roman["detector_model"];
+        let om = &roman["optical_model"];
 
-        let centres = dm
-            .xy_centers
-            .into_iter()
-            .map(|(sca, v)| (sca, (v[0], v[1])))
-            .collect();
+        let crpix = (
+            yaml_f64(&dm["crpix1"], "crpix1")?,
+            yaml_f64(&dm["crpix2"], "crpix2")?,
+        );
+        let naxis = (
+            yaml_f64(&dm["naxis1"], "naxis1")?,
+            yaml_f64(&dm["naxis2"], "naxis2")?,
+        );
+        let plate_scale = yaml_f64(&dm["plate_scale"], "plate_scale")?;
+        let pixel_scale = yaml_f64(&dm["pixel_scale"], "pixel_scale")?;
 
-        let distortion = dm
-            .chip_distortion
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(sca, d)| {
-                (
+        let mut centres = HashMap::new();
+        let xy_map = dm["xy_centers"]
+            .as_hash()
+            .ok_or_else(|| "missing detector_model.xy_centers".to_string())?;
+        for (k, v) in xy_map {
+            let sca = yaml_i32_key(k, "xy_centers")?;
+            let coords = yaml_vec_f64(v, "xy_centers")?;
+            if coords.len() < 2 {
+                return Err(format!("xy_centers[{sca}] needs 2 values"));
+            }
+            centres.insert(sca, (coords[0], coords[1]));
+        }
+
+        let mut distortion = HashMap::new();
+        if let Some(cd_map) = dm["chip_distortion"].as_hash() {
+            for (k, d) in cd_map {
+                let sca = yaml_i32_key(k, "chip_distortion")?;
+                distortion.insert(
                     sca,
                     ChipDistortion {
-                        xdist: d.xdist_ij_coeff,
-                        ydist: d.ydist_ij_coeff,
-                        xdist_inv: d.xdist_inv_ij_coeff,
-                        ydist_inv: d.ydist_inv_ij_coeff,
+                        xdist: yaml_mat_f64(&d["xdist_ij_coeff"], "xdist_ij_coeff")?,
+                        ydist: yaml_mat_f64(&d["ydist_ij_coeff"], "ydist_ij_coeff")?,
+                        xdist_inv: yaml_mat_f64(&d["xdist_inv_ij_coeff"], "xdist_inv_ij_coeff")?,
+                        ydist_inv: yaml_mat_f64(&d["ydist_inv_ij_coeff"], "ydist_inv_ij_coeff")?,
                     },
-                )
-            })
-            .collect();
+                );
+            }
+        }
+
+        let wl_reference = yaml_f64(&om["wl_reference"], "wl_reference")?;
+        let wl_transform_linear = om["wl_transform"]
+            .as_str()
+            .ok_or_else(|| "missing optical_model.wl_transform".to_string())?
+            .to_lowercase()
+            == "linear";
 
         let mut orders = HashMap::new();
-        for (ord, val) in om.orders {
-            let Some(map) = val.as_mapping() else { continue };
-            let xmap_val = map.get(serde_yaml::Value::String("xmap_ij_coeff".into()));
-            let Ok(xmap) = xmap_val
-                .ok_or(())
-                .and_then(|v| serde_yaml::from_value::<Vec<Vec<f64>>>(v.clone()).map_err(|_| ()))
-            else {
+        let ord_map = om["orders"]
+            .as_hash()
+            .ok_or_else(|| "missing optical_model.orders".to_string())?;
+        for (k, val) in ord_map {
+            let ord = yaml_str_key(k, "orders")?;
+            let Ok(xmap) = yaml_mat_f64(&val["xmap_ij_coeff"], "xmap_ij_coeff") else {
                 continue;
             };
-            let ymap: Vec<Vec<f64>> = serde_yaml::from_value(
-                map.get(serde_yaml::Value::String("ymap_ij_coeff".into()))
-                    .cloned()
-                    .ok_or("missing ymap_ij_coeff")?,
-            )
-            .map_err(|e| format!("ymap_ij_coeff: {e}"))?;
-            let crv: Vec<Vec<Vec<f64>>> = serde_yaml::from_value(
-                map.get(serde_yaml::Value::String("crv_ijk_coeff".into()))
-                    .cloned()
-                    .ok_or("missing crv_ijk_coeff")?,
-            )
-            .map_err(|e| format!("crv_ijk_coeff: {e}"))?;
-            let ids: Vec<Vec<Vec<f64>>> = serde_yaml::from_value(
-                map.get(serde_yaml::Value::String("ids_ijk_coeff".into()))
-                    .cloned()
-                    .ok_or("missing ids_ijk_coeff")?,
-            )
-            .map_err(|e| format!("ids_ijk_coeff: {e}"))?;
-            orders.insert(ord, OrderCoeffs { xmap, ymap, crv, ids });
+            let ymap = yaml_mat_f64(&val["ymap_ij_coeff"], "ymap_ij_coeff")?;
+            let crv = yaml_tensor_f64(&val["crv_ijk_coeff"], "crv_ijk_coeff")?;
+            let ids = yaml_tensor_f64(&val["ids_ijk_coeff"], "ids_ijk_coeff")?;
+            orders.insert(
+                ord,
+                OrderCoeffs {
+                    xmap,
+                    ymap,
+                    crv,
+                    ids,
+                },
+            );
         }
 
         Ok(Self {
-            crpix: (dm.crpix1, dm.crpix2),
-            naxis: (dm.naxis1, dm.naxis2),
-            plate_scale: dm.plate_scale,
-            pixel_scale: dm.pixel_scale,
+            crpix,
+            naxis,
+            plate_scale,
+            pixel_scale,
             centres,
             distortion,
-            wl_reference: om.wl_reference,
-            wl_transform_linear: om.wl_transform.to_lowercase() == "linear",
+            wl_reference,
+            wl_transform_linear,
             orders,
             offset: None,
         })
@@ -342,11 +376,7 @@ impl OpticalModel {
         let Some(c) = self.distortion.get(&sca) else {
             return (x, y);
         };
-        if !(x > -1000.0
-            && x < self.naxis.0 + 1000.0
-            && y > -1000.0
-            && y < self.naxis.1 + 1000.0)
-        {
+        if !(x > -1000.0 && x < self.naxis.0 + 1000.0 && y > -1000.0 && y < self.naxis.1 + 1000.0) {
             return (f64::NAN, f64::NAN);
         }
         let u = (x - self.crpix.0) / self.naxis.0;
@@ -392,14 +422,7 @@ impl OpticalModel {
     }
 
     #[inline]
-    fn disperse_one_wl(
-        &self,
-        xf: f64,
-        yf: f64,
-        sca: i32,
-        a: f64,
-        c: &OrderCoeffs,
-    ) -> (f64, f64) {
+    fn disperse_one_wl(&self, xf: f64, yf: f64, sca: i32, a: f64, c: &OrderCoeffs) -> (f64, f64) {
         let xm = polyval2d(xf, yf, &c.xmap);
         let ym = polyval2d(xf, yf, &c.ymap);
         let mut dy = 0.0;
@@ -523,7 +546,12 @@ impl OpticalModel {
     }
 
     /// Invert zeroth-order detector positions (1-based) to FPA (deg) via Newton's method.
-    pub fn zeroth_source(&self, xs: &[f64], ys: &[f64], sca: i32) -> Result<(Vec<f64>, Vec<f64>), String> {
+    pub fn zeroth_source(
+        &self,
+        xs: &[f64],
+        ys: &[f64],
+        sca: i32,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
         let c = self
             .orders
             .get("0")
