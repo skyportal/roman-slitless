@@ -35,8 +35,8 @@ import re
 
 import numpy as np
 import pandas as pd
-from scipy.spatial import cKDTree
 
+from .. import _core
 from ..mast import RangeFile, parse_polygon, tap
 
 ZP_NJY = 31.4  # AB magnitude of 1 nJy
@@ -116,23 +116,22 @@ def read_catalog(obs_id: str) -> pd.DataFrame | None:
 
 def tangent(ra, dec, ra0: float, dec0: float):
     """Gnomonic projection about (ra0, dec0), arcsec."""
-    ra, dec, a0, d0 = np.radians(np.asarray(ra, float)), np.radians(np.asarray(dec, float)), *np.radians([ra0, dec0])
-    c = np.sin(d0) * np.sin(dec) + np.cos(d0) * np.cos(dec) * np.cos(ra - a0)
-    x = np.cos(dec) * np.sin(ra - a0) / c
-    y = (np.cos(d0) * np.sin(dec) - np.sin(d0) * np.cos(dec) * np.cos(ra - a0)) / c
-    return np.degrees(x) * 3600, np.degrees(y) * 3600
+    return _core.imaging_tangent(
+        np.ascontiguousarray(np.atleast_1d(np.asarray(ra, float)), dtype=np.float64),
+        np.ascontiguousarray(np.atleast_1d(np.asarray(dec, float)), dtype=np.float64),
+        float(ra0),
+        float(dec0),
+    )
 
 
 def untangent(x, y, ra0: float, dec0: float):
     """Inverse of tangent: (ra, dec) in degrees from arcsec offsets."""
-    x, y = np.radians(np.asarray(x, float) / 3600), np.radians(np.asarray(y, float) / 3600)
-    a0, d0 = np.radians([ra0, dec0])
-    rho = np.hypot(x, y)
-    c = np.arctan(rho)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        dec = np.arcsin(np.cos(c) * np.sin(d0) + np.where(rho > 0, y * np.sin(c) * np.cos(d0) / rho, 0))
-    ra = a0 + np.arctan2(x * np.sin(c), rho * np.cos(d0) * np.cos(c) - y * np.sin(d0) * np.sin(c))
-    return np.degrees(ra) % 360, np.degrees(dec)
+    return _core.imaging_untangent(
+        np.ascontiguousarray(np.atleast_1d(np.asarray(x, float)), dtype=np.float64),
+        np.ascontiguousarray(np.atleast_1d(np.asarray(y, float)), dtype=np.float64),
+        float(ra0),
+        float(dec0),
+    )
 
 
 def gaia_tie(x, y, gx, gy, radius: float):
@@ -142,39 +141,13 @@ def gaia_tie(x, y, gx, gy, radius: float):
     arcsec fit an affine map (a shift alone with fewer than MIN_AFFINE pairs), which takes up the
     rotation that comes with large pointing errors.
     """
-    if len(x) < MIN_TIE or len(gx) < MIN_TIE:
-        return None
-    tree = cKDTree(np.c_[gx, gy])
-    nb = tree.query_ball_point(np.c_[x, y], radius)
-    i = np.repeat(np.arange(len(x)), [len(n) for n in nb])
-    if len(i) < MIN_TIE:
-        return None
-    j = np.concatenate(nb).astype(int)
-    dx, dy = gx[j] - x[i], gy[j] - y[i]
-    b = 0.25 if radius <= 10 else 1.0
-    n = int(np.ceil(radius / b))
-    H, ex, ey = np.histogram2d(dx, dy, bins=2 * n, range=[[-n * b, n * b]] * 2)
-    k = np.unravel_index(H.argmax(), H.shape)
-    cx, cy = 0.5 * (ex[k[0]] + ex[k[0] + 1]), 0.5 * (ey[k[1]] + ey[k[1] + 1])
-    sel = np.hypot(dx - cx, dy - cy) < 2 * b
-    if sel.sum() < MIN_TIE:
-        return None
-    p = np.c_[x, y]
-    A, t = np.eye(2), np.array([np.median(dx[sel]), np.median(dy[sel])])
-    for r in (1.0, 0.3, 0.3):
-        d, j = tree.query(p @ A.T + t, distance_upper_bound=r)
-        ok = np.isfinite(d)
-        if ok.sum() < MIN_TIE:
-            return None
-        src, dst = p[ok], np.c_[gx, gy][j[ok]]
-        if ok.sum() >= MIN_AFFINE:
-            M = np.linalg.lstsq(np.c_[src, np.ones(len(src))], dst, rcond=None)[0]
-            A, t = M[:2].T, M[2]
-        else:
-            A, t = np.eye(2), np.median(dst - src, axis=0)
-    res = src @ A.T + t - dst
-    rms = 1.4826 * np.median(np.hypot(*(res - np.median(res, axis=0)).T))
-    return A, t, int(ok.sum()), float(rms)
+    return _core.imaging_gaia_tie(
+        np.ascontiguousarray(x, dtype=np.float64),
+        np.ascontiguousarray(y, dtype=np.float64),
+        np.ascontiguousarray(gx, dtype=np.float64),
+        np.ascontiguousarray(gy, dtype=np.float64),
+        float(radius),
+    )
 
 
 def tie(det: pd.DataFrame, gaia: pd.DataFrame):
@@ -252,17 +225,14 @@ def coverage(ra, dec, fr: pd.DataFrame) -> pd.DataFrame:
 def group(x, y, snr, r50, link=LINK) -> np.ndarray:
     """Source label of each detection: the highest-S/N detection not yet taken claims everything untaken within
     clip(r50 / 2, *link) arcsec of it, and so on down."""
-    tree = cKDTree(np.c_[x, y])
-    label = np.full(len(x), -1)
-    radius = np.clip(0.5 * np.nan_to_num(r50), *link)
-    k = 0
-    for i in np.argsort(-snr):
-        if label[i] >= 0:
-            continue
-        nb = np.asarray(tree.query_ball_point((x[i], y[i]), radius[i]), int)
-        label[nb[label[nb] < 0]] = k
-        k += 1
-    return label
+    return _core.imaging_group(
+        np.ascontiguousarray(x, dtype=np.float64),
+        np.ascontiguousarray(y, dtype=np.float64),
+        np.ascontiguousarray(snr, dtype=np.float64),
+        np.ascontiguousarray(r50, dtype=np.float64),
+        float(link[0]),
+        float(link[1]),
+    )
 
 
 def merge(det: pd.DataFrame, fr: pd.DataFrame, min_det: int = MIN_DET, min_frac: float = MIN_FRAC,
@@ -322,45 +292,42 @@ def mag_at(cat: pd.DataFrame, lam_nm: float) -> np.ndarray:
 
 def match(ra1, dec1, ra2, dec2, radius: float) -> tuple[np.ndarray, np.ndarray]:
     """Index pairs of mutual nearest neighbours closer than radius (arcsec)."""
-    if len(ra1) == 0 or len(ra2) == 0:
-        return np.zeros(0, int), np.zeros(0, int)
-    ra0, dec0 = float(np.median(ra1)), float(np.median(dec1))
-    p1, p2 = np.c_[tangent(ra1, dec1, ra0, dec0)], np.c_[tangent(ra2, dec2, ra0, dec0)]
-    d, j = cKDTree(p2).query(p1, distance_upper_bound=radius)
-    i = np.where(np.isfinite(d))[0]
-    _, back = cKDTree(p1).query(p2[j[i]])
-    i = i[back == i]
-    return i, j[i]
+    return _core.imaging_match(
+        np.ascontiguousarray(ra1, dtype=np.float64),
+        np.ascontiguousarray(dec1, dtype=np.float64),
+        np.ascontiguousarray(ra2, dtype=np.float64),
+        np.ascontiguousarray(dec2, dtype=np.float64),
+        float(radius),
+    )
 
 
 def near_bright_star(src: pd.DataFrame, gaia: pd.DataFrame) -> np.ndarray:
     """Sources within star_radius of a Gaia star brighter than STAR_G."""
-    g = gaia[gaia.mag < STAR_G]
-    out = np.zeros(len(src), bool)
-    if g.empty or src.empty:
-        return out
-    ra0, dec0 = float(np.median(src.ra)), float(np.median(src.dec))
-    tree = cKDTree(np.c_[tangent(src.ra.values, src.dec.values, ra0, dec0)])
-    for p, r in zip(np.c_[tangent(g.ra.values, g.dec.values, ra0, dec0)], star_radius(g.mag.values)):
-        out[tree.query_ball_point(p, r)] = True
-    return out
+    if gaia.empty or src.empty:
+        return np.zeros(len(src), bool)
+    return _core.imaging_near_bright_star(
+        np.ascontiguousarray(src.ra.values, dtype=np.float64),
+        np.ascontiguousarray(src.dec.values, dtype=np.float64),
+        np.ascontiguousarray(gaia.ra.values, dtype=np.float64),
+        np.ascontiguousarray(gaia.dec.values, dtype=np.float64),
+        np.ascontiguousarray(gaia.mag.values, dtype=np.float64),
+        float(STAR_G),
+    )
 
 
 def fragments(src: pd.DataFrame, k: float = FRAGMENT) -> np.ndarray:
     """Sources within k half-light radii of a brighter source that is not itself a fragment; never Gaia stars."""
-    out = np.zeros(len(src), bool)
     if src.empty:
-        return out
-    ra0, dec0 = float(np.median(src.ra)), float(np.median(src.dec))
-    xy = np.c_[tangent(src.ra.values, src.dec.values, ra0, dec0)]
-    tree = cKDTree(xy)
-    m, reach = src.mag_grism.values, k * np.nan_to_num(src.shape_r.values)
-    for i in np.argsort(m):
-        if out[i] or reach[i] < LINK[0]:
-            continue
-        j = np.asarray(tree.query_ball_point(xy[i], reach[i]), int)
-        out[j[m[j] > m[i]]] = True
-    return out & (src.gaia_id.values < 0)
+        return np.zeros(len(src), bool)
+    return _core.imaging_fragments(
+        np.ascontiguousarray(src.ra.values, dtype=np.float64),
+        np.ascontiguousarray(src.dec.values, dtype=np.float64),
+        np.ascontiguousarray(src.mag_grism.values, dtype=np.float64),
+        np.ascontiguousarray(src.shape_r.values, dtype=np.float64),
+        np.ascontiguousarray(src.gaia_id.values, dtype=np.int64),
+        float(k),
+        float(LINK[0]),
+    )
 
 
 def sources(det: pd.DataFrame, fr: pd.DataFrame, gaia: pd.DataFrame, mag_max: float) -> pd.DataFrame:

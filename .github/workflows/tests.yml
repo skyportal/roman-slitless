@@ -7,6 +7,19 @@ on:
   workflow_dispatch:
 
 jobs:
+  rust-core:
+    name: rust-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test Rust core
+        run: cargo test -p roman-slitless-core --release
+
   tests:
     name: py${{ matrix.python-version }}
     runs-on: ubuntu-latest
@@ -16,6 +29,10 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - uses: astral-sh/setup-uv@v6
         with:

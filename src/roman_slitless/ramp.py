@@ -25,6 +25,8 @@ from typing import NamedTuple
 import numpy as np
 from scipy.ndimage import binary_dilation, median_filter, uniform_filter, uniform_filter1d
 
+from . import _core
+
 FRAME_TIME = 5.14116  # s
 SATURATION = 25000.0  # DN, raw
 GAIN = 1.8  # e/DN, assumed
@@ -78,7 +80,13 @@ def saturation_mask(cube: np.ndarray, level: float = SATURATION) -> np.ndarray:
 
 def ols_slope(v: np.ndarray, t, ok: np.ndarray | None = None) -> np.ndarray:
     """Per-pixel least-squares slope of v (nread, ...) against times t, over the reads where ok is True."""
-    t = np.asarray(t, float).reshape(-1, *([1] * (v.ndim - 1)))
+    v = np.asarray(v)
+    t_arr = np.ascontiguousarray(t, dtype=np.float64)
+    if v.ndim == 3:
+        v32 = np.ascontiguousarray(v, dtype=np.float32)
+        ok_arr = None if ok is None else np.ascontiguousarray(ok, dtype=bool)
+        return _core.ramp_ols_slope(v32, t_arr, ok_arr)
+    t = t_arr.reshape(-1, *([1] * (v.ndim - 1)))
     if ok is None:
         tc = (t - t.mean()).ravel()
         return np.tensordot(tc, v, axes=(0, 0)) / np.sum(tc ** 2)
@@ -161,17 +169,12 @@ def jump_slope(v: np.ndarray, t, ok: np.ndarray | None = None, nsig: float = 5.0
 
     A read-to-read difference more than nsig robust sigma from the pixel's median difference is a
     jump (two passes, the second with the jumps left out of median and sigma). `read_noise` (DN per
-    read) floors sigma. Columns are done in blocks to bound memory.
+    read) floors sigma.
     """
-    nr, ny, nx = v.shape
-    t = np.asarray(t, float)
-    ok = np.ones(v.shape, bool) if ok is None else ok
-    rate = np.empty((ny, nx))
-    njump = np.zeros((ny, nx), np.int16)
-    for c in range(0, nx, block):
-        s = slice(c, c + block)
-        rate[:, s], njump[:, s] = _jump_block(v[:, :, s].astype(float), t, ok[:, :, s], nsig, read_noise)
-    return rate, njump
+    v32 = np.ascontiguousarray(v, dtype=np.float32)
+    t_arr = np.ascontiguousarray(t, dtype=np.float64)
+    ok_arr = None if ok is None else np.ascontiguousarray(ok, dtype=bool)
+    return _core.ramp_jump_slope(v32, t_arr, ok_arr, float(nsig), None if read_noise is None else float(read_noise))
 
 
 def _median0(x: np.ndarray) -> np.ndarray:
@@ -274,44 +277,23 @@ def rate_image(cube: np.ndarray, y0: int = 0, times=None, steps=STEPS, source_ma
     if len(t) != nr or nr < 2:
         raise ValueError(f"need >= 2 resultants and one time per resultant ({nr} resultants, {len(t)} times)")
     c0, c1 = columns or (0, nx)
-    ok = saturation_mask(cube, saturation)
-    # The first resultant is subtracted as a bias so float32 keeps precision; slopes are unchanged.
-    v = np.array(cube, np.float32)
-    v -= v[0].copy()
-    if "refpix" in steps:
-        refpix(v, y0, t)
-    ref = reference_mask(y0, ny, nx)
-    full, mask = None, None
-    if "rows" in steps or (source_mask is None and "channels" in steps):
-        # A nominal 3 DN read-noise floor: this rate only feeds the source mask and the row term.
-        full = jump_slope(v, t, ok, nsig, 3.0)[0] if "jumps" in steps else ols_slope(v, t, ok)
-    if source_mask is not None:
-        mask = np.asarray(source_mask, bool) | ref
-    elif full is not None:
-        mask = mask_sources(full, y0)
-    if "rows" in steps:
-        remove_common_mode(v, mask, t)
-    if "channels" in steps:
-        remove_common_mode(v, mask, t, per_channel=True)
-    rn = read_noise_from_refcols(v, y0) if read_noise is None else float(read_noise)
-
-    w, okw = v[:, :, c0:c1], ok[:, :, c0:c1]
-    if "jumps" in steps:
-        rate, njump = jump_slope(w, t, okw, nsig, rn)
-    else:
-        rate, njump = ols_slope(w, t, okw), np.zeros(w.shape[1:], np.int16)
-    mw = None if mask is None else mask[:, c0:c1]
-    if "rows" in steps:
-        rate = rate - row_term(full, mask)[:, None]
-    if "channels" in steps:
-        rate = rate - channel_terms(rate, mw, c0)
-
-    n = okw.sum(0)
-    err = ramp_error(rate, n, float(np.median(np.diff(t))), rn, gain)
-    dq = np.zeros(rate.shape, np.uint32)
-    dq[n < nr] |= SATURATED
-    dq[n < 2] |= DO_NOT_USE
-    dq[njump > 0] |= JUMP_DET
-    dq[ref[:, c0:c1]] |= DO_NOT_USE
-    rate = np.where(n >= 2, rate, np.nan)
-    return RateImage(rate, err, dq, rn, mw)
+    if ("refpix" in steps or "channels" in steps) and nx % CHAN:
+        raise ValueError(f"rows must be full width (a multiple of {CHAN} columns), got {nx}")
+    sm = None if source_mask is None else np.ascontiguousarray(source_mask, dtype=bool)
+    res = _core.ramp_rate_image(
+        np.ascontiguousarray(cube, dtype=np.float32),
+        int(y0),
+        np.ascontiguousarray(t, dtype=np.float64),
+        "refpix" in steps,
+        "rows" in steps,
+        "channels" in steps,
+        "jumps" in steps,
+        sm,
+        int(c0),
+        int(c1),
+        float(saturation),
+        float(nsig),
+        None if read_noise is None else float(read_noise),
+        float(gain),
+    )
+    return RateImage(res["rate"], res["err"], res["dq"], float(res["read_noise"]), res["mask"])

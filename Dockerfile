@@ -2,9 +2,29 @@
 #
 # roman-slitless runtime image for OSG jobs, published to GHCR and synced to CVMFS.
 #
-# CVMFS serves the image read-only, so the CRDS references the reduction reads are
-# baked in under $CRDS_PATH and every cache points at /tmp. Jobs still need MAST and
-# the Gaia, 2MASS and Legacy Surveys services.
+# Multi-stage build compiles the Rust PyO3 core in a builder stage so the runtime image
+# stays lean (no rustc/cargo shipped). CVMFS serves the image read-only, so the CRDS
+# references are baked in under $CRDS_PATH and every cache points at /tmp.
+FROM python:3.12-slim-bookworm AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    CARGO_HOME=/root/.cargo \
+    RUSTUP_HOME=/root/.rustup \
+    PATH="/root/.cargo/bin:${PATH}"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates build-essential \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock pyproject.toml README.md LICENSE ./
+COPY crates ./crates
+COPY src ./src
+
+RUN python -m pip install --upgrade pip \
+    && pip wheel --no-deps --wheel-dir /wheels .
+
 FROM python:3.12-slim-bookworm
 
 ENV PIP_NO_CACHE_DIR=1 \
@@ -17,10 +37,12 @@ ENV PIP_NO_CACHE_DIR=1 \
     ROMAN_SLITLESS_CACHE=/tmp/roman_slitless
 
 WORKDIR /src
-COPY . .
+COPY --from=builder /wheels /wheels
+COPY tests ./tests
 
 RUN python -m pip install --upgrade pip \
-    && pip install ".[roman,siaf,plot]"
+    && pip install "$(echo /wheels/roman_slitless-*.whl)[roman,siaf,plot]" \
+    && rm -rf /wheels
 
 RUN ROMAN_SLITLESS_CACHE="$CRDS_PATH/references/roman/wfi" python - <<'PY'
 from roman_slitless.calib import ABSFLUX, OPTMODEL, reference
